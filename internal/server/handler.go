@@ -61,6 +61,17 @@ type Runtime struct {
 	//   - 其余分类：统一不罚账号（ErrHardCredit 无余额概念、ErrSessionDead 不可重登）。
 	SingleAccount bool
 
+	// ModelFilter 模型目录的**出口过滤**钩子（nil = 不过滤）。
+	//
+	// 为什么需要它：本结构自带 models 缓存（dynamicModelsTTL = 1h），而渠道内部的
+	// 目录缓存是另一层（如 codearts 的 catalogTTL）。渠道把某个模型标成不可用时，
+	// 只能清自己那层，**碰不到这里的 rt.models** ⇒ 被摘除的模型最长还会继续列出 1 小时
+	// （线上实测 2026-10-26：摘除记录已落盘，/v1/models 仍显示）。
+	//
+	// 故把过滤收敛到唯一出口：本字段在「缓存命中返回」和「新拉取写入」两条路都要过一遍。
+	// 由渠道装配层注入（当前仅 codearts），server 不需要认识具体渠道。
+	ModelFilter func([]provider.ModelInfo) []provider.ModelInfo
+
 	mu       sync.RWMutex
 	models   []provider.ModelInfo
 	fetched  time.Time
@@ -279,6 +290,9 @@ func NewHandler(cfg Config) *Handler {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
 
+// stickyMaxReqs 粘性路由连续成功轮换阈值（默认 50）。
+const stickyMaxReqs = 50
+
 // stickyKey 粘性路由 key（按渠道独立）
 func (h *Handler) stickyKey(kind provider.Kind) string { return kind.String() }
 
@@ -305,6 +319,12 @@ func (h *Handler) pickWithSticky(rt *Runtime, model string) *auth.Auth {
 			// 仍被粘住 ⇒ 每个请求都白打一次必 401 的上游探测。
 			// （MonkeyCode 实测：全日志 16 条 session_dead 401，且一次刷新都没发起。）
 			if ok && !status.Cooling && !status.Disabled && !status.SessionDead && !modelCooled {
+				// R146：粘性账号今天没有额度到期、而池内有账号今天有 ⇒ 立刻让位，
+				// 并把粘性改钉到那个账号（会话粘性不丢）。低流量下 50 次阈值可能横跨数小时，
+				// 快过期的额度等不起。
+				if alt := h.yieldForExpiringToday(rt, model, sticky.uid, time.Now()); alt != nil {
+					return alt
+				}
 				log.Printf("sticky route platform=%s uid=%s count=%d/%d",
 					rt.Kind, sticky.uid, sticky.reqCount, sticky.maxReqs)
 				return acct
@@ -328,6 +348,45 @@ func (h *Handler) pickWithSticky(rt *Runtime, model string) *auth.Auth {
 	h.stickyMu.Unlock()
 	log.Printf("new sticky route platform=%s uid=%s maxReqs=%d", rt.Kind, acct.UID, h.cfg.StickyMaxRequests)
 	return acct
+}
+
+// expiresToday unix 到期时刻是否落在「今天」桶（R105 单一口径：自然日 + 次日 00:00 的抖动缓冲）。
+// 0 或负值 = 无到期信息，返回 false。
+func expiresToday(unixSec int64, now time.Time) bool {
+	if unixSec <= 0 {
+		return false
+	}
+	return provider.ExpireBucketOf(time.Unix(unixSec, 0).Format(time.RFC3339), now) == provider.BucketToday
+}
+
+// yieldForExpiringToday 粘性让位（R146）：粘性账号今天没有额度到期、而池内最优账号今天有，
+// 就把粘性改钉到最优账号并返回它。返回 nil 表示维持粘性。
+//
+// 必须与「会话粘性」共存：让位只发生一次，之后 sticky 记录指向新账号（reqCount 归零），
+// 后续请求继续走同一账号，直到 50 次阈值或它变得不健康。
+func (h *Handler) yieldForExpiringToday(rt *Runtime, model, stickyUID string, now time.Time) *auth.Auth {
+	best := rt.Pool.PickForModel(model)
+	if best == nil || best.UID == stickyUID {
+		return nil
+	}
+	stExp, okSt := rt.Pool.EarliestExpireOf(stickyUID)
+	bsExp, okBs := rt.Pool.EarliestExpireOf(best.UID)
+	if !okSt || !okBs {
+		return nil
+	}
+	// 两者都今天到期时保持粘性：否则两个账号会按到期时刻反复互抢，会话被拆碎。
+	stToday := !stExp.IsZero() && expiresToday(stExp.Unix(), now)
+	bsToday := !bsExp.IsZero() && expiresToday(bsExp.Unix(), now)
+	if !bsToday || stToday {
+		return nil
+	}
+
+	h.stickyMu.Lock()
+	h.sticky[h.stickyKey(rt.Kind)] = &stickyEntry{uid: best.UID, maxReqs: stickyMaxReqs}
+	h.stickyMu.Unlock()
+	log.Printf("sticky yield platform=%s from=%s to=%s reason=expiring_today",
+		rt.Kind, stickyUID, best.UID)
+	return best
 }
 
 // stickySuccess 粘性路由成功：递增请求计数。
@@ -479,7 +538,9 @@ func (h *Handler) modelList() []map[string]any {
 		}
 		infos := h.fetchRuntimeModels(rt)
 		if len(infos) == 0 {
-			infos = rt.StaticModels
+			// 静态兜底同样要过出口过滤：staticCatalog 里就含被摘除的模型
+			// （deepseek-v4-pro / glm-5.3-flash），不过滤就等于把摘除撤销。
+			infos = applyModelFilter(rt.ModelFilter, rt.StaticModels)
 		}
 		for _, mi := range infos {
 			out = append(out, buildModelEntry(k, mi))
@@ -552,6 +613,11 @@ func buildModelEntry(k provider.Kind, mi provider.ModelInfo) map[string]any {
 	if mi.SupportsTools {
 		entry["supports_tools"] = true
 	}
+	// 能出图（文生图/图生图）单独一个标记：与 architecture.input_modalities（能看图）
+	// 是两个维度，客户端靠它区分「画图模型」与「对话模型」（D12）。
+	if mi.SupportsImageGeneration {
+		entry["supports_image_generation"] = true
+	}
 	entry["architecture"] = map[string]any{
 		"input_modalities": mi.InputModalities(),
 		"modality":         mi.Modality(),
@@ -589,12 +655,15 @@ func buildModelEntry(k provider.Kind, mi provider.ModelInfo) map[string]any {
 }
 
 func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
+	// 先取出口过滤函数（nil = 不过滤）。缓存命中与新拉取都要过它，否则
+	// 渠道层刚摘除的模型会被本层的 1h 缓存继续列出（见 Runtime.ModelFilter 注释）。
+	filter := rt.ModelFilter
 	if rt.Kind == provider.WorkBuddy { // 兼容旧单平台缓存观察点
 		dynamicModelsCache.RLock()
 		if len(dynamicModelsCache.ids) > 0 && time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL {
 			out := dynamicModelsCache.ids
 			dynamicModelsCache.RUnlock()
-			return out
+			return applyModelFilter(filter, out)
 		}
 		if !dynamicModelsCache.lastFail.IsZero() && time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown {
 			dynamicModelsCache.RUnlock()
@@ -606,14 +675,14 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 	if len(rt.models) > 0 && time.Since(rt.fetched) < dynamicModelsTTL {
 		out := rt.models
 		rt.mu.RUnlock()
-		return out
+		return applyModelFilter(filter, out)
 	}
 	if rt.Kind != provider.WorkBuddy && !rt.lastFail.IsZero() && time.Since(rt.lastFail) < modelsFetchFailCooldown {
 		rt.mu.RUnlock()
 		return nil
 	}
 	rt.mu.RUnlock()
-	// 多账号回退（R133）：模型目录是**渠道维度**的，而 Pick 只取一个账号。
+	// 多账号回退（R143）：模型目录是**渠道维度**的，而 Pick 只取一个账号。
 	// 只要池里有一个「拉不到目录」的账号——comate 未开通模型时 /models 返回
 	// items=[]，token 失效时返回 401——单次 Pick 抽中它的那一刻，整条渠道的
 	// 模型面就归零并进入 5min 负缓存。实测事故：加了第二个 WPS 账号后
@@ -686,7 +755,15 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 		dynamicModelsCache.lastFail = time.Time{}
 		dynamicModelsCache.Unlock()
 	}
-	return infos
+	return applyModelFilter(filter, infos)
+}
+
+// applyModelFilter 出口过滤的薄封装：filter 为 nil 时原样返回（零开销，不受影响渠道）。
+func applyModelFilter(filter func([]provider.ModelInfo) []provider.ModelInfo, models []provider.ModelInfo) []provider.ModelInfo {
+	if filter == nil {
+		return models
+	}
+	return filter(models)
 }
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -799,6 +876,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			statRow.Time = now.Format("01-02 15:04:05")
 			statRow.TTFBMs = sw.ttfbMs
 			statRow.TotalSec = now.Sub(sw.start).Seconds()
+			// 单行 tok/s 用**端到端**口径（token ÷ 总耗时）：这一行要回答
+			// 「这个请求我等了多久才等到这些 token」，因此排队与 prefill 必须
+			// 计入分母。旧口径（减去 TTFB）会给 33 秒只吐 93 token 的请求标
+			// 309 tok/s，与实际感知完全相反（R147）。
+			if statRow.Tok > 0 && statRow.TotalSec > 0 {
+				statRow.TokPerSec = float64(statRow.Tok) / statRow.TotalSec
+			}
 			if statRow.Status == 0 {
 				statRow.Status = http.StatusOK
 			}
@@ -868,6 +952,33 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if res.lastKind == provider.ErrQueued {
 			// 全号排队：给合规的重试信号（与 body 里的 retry_after_seconds 一致）。
 			w.Header().Set("Retry-After", "30")
+		}
+		// 429 软限流透传前也补 Retry-After。
+		//
+		// 动机（实测 2026-10-31）：raccoon 的 429 报文里没有任何重置时间戳
+		// （{"code":"user_model_rate_limited","message":"您的模型请求频率超限，请稍后重试"}），
+		// 故 softRateCooldown 落回固定窗口，而客户端拿不到重试信号后自己按默认策略退避
+		// （实测 22s）→ 正好撞进冷却窗口 → 又吃一次 429。
+		// 把同一信号透给客户端：上游给了就照抄，没给就兜底 60s（与 SoftCooldown 同值）。
+		//
+		// 为什么兜底 60s 而不是官方指数退避的首次值 1s（2026-10-31 实测修正）：
+		// 官方 429 后**立刻放弃**（is_fatal=True、2.5s 结束、total_tokens=0），根本不走它
+		// 自己那套 1s/2s/4s 退避；真正恢复靠「静默等窗口过去」——实测我方最后一次 429
+		// （14:12:12）之后，官方客户端到 14:53:30 仍在 429，直到 15:15 才恢复，即窗口是
+		// 分钟级。给 1s 会让客户端每秒一撞、把窗口越撞越长。
+		//
+		// ⚠️ 只在本分支**尚未**设过 Retry-After 时生效：排队（ErrQueued）也是 429 且上一步
+		// 已按上游 retry_after_seconds 给了 30，覆盖它会把排队语义改坏（下一个号并非限流，
+		// 重试节奏应与排队提示一致）。实测踩到：不加这个判断时
+		// TestAllQueuedReturns429WithRetryAfter 从 30 变成 1。
+		if res.lastKind == provider.ErrSoftRate || res.lastStatus == http.StatusTooManyRequests {
+			if w.Header().Get("Retry-After") == "" {
+				retry := "60"
+				if ra, ok := clientRetryAfter(res.lastBody); ok {
+					retry = ra
+				}
+				w.Header().Set("Retry-After", retry)
+			}
 		}
 		transparentError(w, res.lastStatus, res.lastBody)
 		return
@@ -941,7 +1052,21 @@ func (h *Handler) serveRotation(
 		tried[acct.UID] = true
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			log.Printf("refresh start platform=%s uid=%s reason=request", rt.Kind, acct.UID)
-			if err := rt.Upstream.RefreshToken(acct); err != nil {
+			// 单飞 + 内层重检：同一账号的并发请求只放一次刷新出去。这一步最关键 ——
+			// refresh_token 是单会话的，并发刷新必然一方拿到 refresh_conflict，而失败方
+			// 会被下面这个分支推进冷却（默认 10 分钟），表现为「一并发就 503」。
+			if err := provider.RefreshOnce(acct, func() error {
+				if !acct.NeedsRefresh(h.cfg.RefreshSkew) {
+					return nil // 已被并发的另一次刷新刷过
+				}
+				if rerr := rt.Upstream.RefreshToken(acct); rerr != nil {
+					return rerr
+				}
+				if serr := acct.SaveAtomic(); serr != nil {
+					log.Printf("refresh save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, serr)
+				}
+				return nil
+			}); err != nil {
 				log.Printf("refresh failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, err)
 				lastErr = err
 				h.stickyClear(rt)
@@ -962,9 +1087,6 @@ func (h *Handler) serveRotation(
 					rt.Pool.Cooldown(acct.UID, pool.CoolErr, h.cfg.ErrCooldown, "refresh: "+err.Error())
 				}
 				continue
-			}
-			if err := acct.SaveAtomic(); err != nil {
-				log.Printf("refresh save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, err)
 			}
 			log.Printf("refresh success platform=%s uid=%s expires_at=%d", rt.Kind, acct.UID, acct.ExpiresAt)
 		}
@@ -1037,6 +1159,15 @@ func (h *Handler) serveRotation(
 				// 早就写着「请求级错误，不罚号不轮转，透传原文」，但本 case 漏了它们 ⇒ 落到
 				// default 做 NoteError 计数，等于拿客户端的问题惩罚健康账号。本地拒绝型渠道
 				// （monkeycode / loomy / raccoon / minimax）最容易触发这条路径。
+				//
+				// ⚠️ 2026-11-17 补日志：这条路径此前**一行日志都不写**，只回写响应体。
+				// 实测事故——小浣熊（raccoon）上游按 content_filter 拒绝请求时，网关侧
+				// data/app.log 全量零命中，只能靠反查客户端会话记录才定住「400 是上游报的
+				// 还是网关报的」。请求级错误不罚号，但它**确实发生了**，必须留证据：
+				// 记 status + kind + 上游原文摘要，否则同类问题下次仍得从客户端侧倒推。
+				// 只记日志，判定/冷却/透传行为一字未改。
+				log.Printf("upstream error platform=%s uid=%s model=%s status=%d kind=%s body=%s（请求级错误：不罚号、不轮换，原样透传）",
+					rt.Kind, acct.UID, model, status, kind, truncateBody(respBody))
 				transparentError(w, status, respBody)
 				return
 			case provider.ErrModelBlocked:
@@ -1194,16 +1325,17 @@ func (h *Handler) serveRotation(
 					Credit: usageCredit(usage)})
 			}
 			// 运行统计：模型维度记账（有 usage 才计，对齐 sidecar 的 u.found 语义）。
-			// 吞吐仅在流式下有意义：genSec = 总耗时 − TTFB；引擎内对 ≤50ms 的样本只计 TTFB。
 			if h.stats != nil {
 				pt, ct, _ := usageTokens(usage)
 				if pt > 0 || ct > 0 {
-					gen := time.Since(sw.start).Seconds() - float64(sw.ttfbMs)/1000
-					h.stats.AddUsage(acctModel, pt, ct, usageCredit(usage), sw.ttfbMs, gen, cu.cached, cu.reported, time.Now())
+					h.stats.AddUsage(acctModel, pt, ct, usageCredit(usage), sw.ttfbMs, cu.cached, cu.reported, time.Now())
+					// 滑动窗口吞吐：把 completion token 按「每秒写帧数占比」摊到秒桶，
+					// 面板显示窗口内平均 tok/s。为什么不在这里算比值：分母用
+					// 「总耗时 − TTFB」会把排队/prefill 整段抹掉（实测小浣熊夸大
+					// 3.56×），而单请求比值本身也无法表达「某一秒吐出多少」——
+					// 上游吞吐每秒都在变（见 docs/adr/accepted/r132-*.md）。
+					h.stats.AddTput(acctModel, ct, sw.chunks, time.Now())
 					statRow.Tok = ct
-					if gen > 0 {
-						statRow.TokPerSec = float64(ct) / gen
-					}
 				}
 				statRow.Credit = usageCredit(usage)
 			}
@@ -1299,9 +1431,10 @@ func (h *Handler) serveRotation(
 			u, _ := resp["usage"].(map[string]any)
 			pt, ct, _ := usageTokens(u)
 			if pt > 0 || ct > 0 {
-				gen := time.Since(sw.start).Seconds() - float64(sw.ttfbMs)/1000
 				cu := cacheUsageOf(u)
-				h.stats.AddUsage(acctModel, pt, ct, usageCredit(u), sw.ttfbMs, gen, cu.cached, cu.reported, time.Now())
+				h.stats.AddUsage(acctModel, pt, ct, usageCredit(u), sw.ttfbMs, cu.cached, cu.reported, time.Now())
+				// 非流式一次性写回：无分帧时序可依，故不产生窗口速率样本
+				// （前端显示「—」比显示一个端到端假速率更诚实）。
 				statRow.Tok = ct
 			}
 			statRow.Credit = usageCredit(u)
@@ -1465,7 +1598,7 @@ func (h *Handler) runtimeForModel(model string) (*Runtime, string, error) {
 	// 直通形态（`cline-free/*`）——后者首段不是渠道名，必须整串当上游模型名（决议 R59）。
 	kind, upstream, ok := provider.SplitModelID(model)
 	if !ok {
-		return nil, "", fmt.Errorf("model must use explicit prefix: workbuddy/<model> / workbuddyai/<model> / traework/<model> / qoder/<model> / qodercn/<model> / qodercom/<model> / qwenwork/<model> / glm/<model> / oczen/<model> / kilo/<model> / minimax/<model> / lobsterai/<model> / zcode/<model> / gemini/<model> / codearts/<model>；Cline 免费池直接用上游 ID（cline-free/<model>）%s", h.aliasHint())
+		return nil, "", fmt.Errorf("model must use explicit prefix: workbuddy/<model> / workbuddyai/<model> / traework/<model> / qoder/<model> / qodercn/<model> / qodercom/<model> / qwenwork/<model> / glm/<model> / oczen/<model> / kilo/<model> / minimax/<model> / lobsterai/<model> / zcode/<model> / gemini/<model> / codearts/<model> / chatgpt/<model>；Cline 免费池直接用上游 ID（cline-free/<model>）%s", h.aliasHint())
 	}
 	rt := h.getRuntime(kind)
 	if rt == nil || rt.Pool == nil || rt.Upstream == nil {
@@ -1609,12 +1742,18 @@ func usageCredit(u map[string]any) float64 {
 }
 
 // statWriter 记录首字节写出时刻（TTFB 口径：客户端等到的第一个响应字节，
-// 含状态行/响应头——WriteHeader/Write/Flush 三者先到先记）。
+// 含状态行/响应头——WriteHeader/Write/Flush 三者先到先记），并顺带按秒统计
+// 写出的帧数（流式吞吐滑动窗口的唯一数据源）。
 type statWriter struct {
 	http.ResponseWriter
 	start   time.Time
 	ttfbMs  int64
 	written bool
+	// chunks unix 秒 -> 该秒写出的非空 Write 次数。
+	// 一次 SSE 帧 = 一次 Write（streamCore/各渠道 Stream 都是逐帧 Write），
+	// 故这是「token 投递按秒分布」的代理量：token 精确值只有末帧 usage 才有，
+	// 完成后按本表占比把 completion token 摊到各秒（见 stats.AddTput）。
+	chunks map[int64]int
 }
 
 func (sw *statWriter) noteFirstByte() {
@@ -1631,6 +1770,13 @@ func (sw *statWriter) WriteHeader(code int) {
 
 func (sw *statWriter) Write(p []byte) (int, error) {
 	sw.noteFirstByte()
+	// 空写不计帧：JSON 空帧与心跳不该算成一次 token 投递。
+	if len(p) > 0 {
+		if sw.chunks == nil {
+			sw.chunks = map[int64]int{}
+		}
+		sw.chunks[time.Now().Unix()]++
+	}
 	return sw.ResponseWriter.Write(p)
 }
 
@@ -1775,7 +1921,7 @@ func (h *Handler) ChannelModels() map[provider.Kind][]provider.ModelInfo {
 		}
 		infos := h.fetchRuntimeModels(rt)
 		if len(infos) == 0 {
-			infos = rt.StaticModels
+			infos = applyModelFilter(rt.ModelFilter, rt.StaticModels)
 		}
 		out[k] = infos
 	}
@@ -1801,10 +1947,10 @@ func (h *Handler) CachedChannelModels() map[provider.Kind][]provider.ModelInfo {
 		models := rt.models
 		rt.mu.RUnlock()
 		if len(models) > 0 {
-			out[k] = models
+			out[k] = applyModelFilter(rt.ModelFilter, models)
 			continue
 		}
-		out[k] = rt.StaticModels
+		out[k] = applyModelFilter(rt.ModelFilter, rt.StaticModels)
 	}
 	return out
 }
@@ -1993,6 +2139,30 @@ func (h *Handler) softRateCooldown(body string) time.Duration {
 		d = softRateResetMaxCap
 	}
 	return d
+}
+
+// clientRetryAfter 透传给客户端的 Retry-After 秒数。
+//
+// 优先用上游响应体里的重置时间戳（与 softRateCooldown 同一判据，不重复实现）；
+// 未命中返回 ok=false，调用方回退 60s（见调用点注释的实测理由）。
+// 上限取 60s —— 限流窗口一般就在这个量级，给更大的值只会让客户端白等。
+func clientRetryAfter(body []byte) (string, bool) {
+	ts, ok := softRateResetTs(string(body))
+	if !ok {
+		return "", false
+	}
+	d := time.Until(ts)
+	if d <= 0 {
+		return "", false
+	}
+	secs := int(d.Seconds() + 0.5)
+	if secs < 1 {
+		secs = 1
+	}
+	if secs > 60 {
+		secs = 60
+	}
+	return strconv.Itoa(secs), true
 }
 
 // softRateResetTs 提取限流响应体中的重置时间戳（UTC+8 墙钟）；未命中返回 false。

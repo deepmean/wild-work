@@ -25,11 +25,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"wild-work/internal/auth"
+	"wild-work/internal/pool"
 	"wild-work/internal/provider"
 )
 
@@ -221,6 +223,12 @@ func TestMaaSTypeParticipatesInSignature(t *testing.T) {
 func TestAgentTypeExcludedFromSignature(t *testing.T) {
 	var gotAuth, gotAgent, gotLang, gotChatID, gotSession string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 只记录对话请求：R145 起 ChatStream 会在流结束/关闭时对同一 Base 发一次
+		// 会话心跳（PUT …/chat-session/heartbeat），它会覆盖下面这些变量。
+		if strings.HasSuffix(r.URL.Path, EpChatSessionHeartbeat) {
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+			return
+		}
 		gotAuth = r.Header.Get("Authorization")
 		gotAgent = r.Header.Get(HeaderAgentType)
 		gotLang = r.Header.Get(HeaderLang)
@@ -240,7 +248,8 @@ func TestAgentTypeExcludedFromSignature(t *testing.T) {
 	_ = rc.Close()
 
 	signed := SignedHeaderNames(gotAuth)
-	for _, bad := range []string{"agent-type", "x-language", "chat-id", "session-id", "lang"} {
+	// R145：user-session-id 也必须签名后追加 —— 实测进 canonical 会 401 APIG.0301（心跳端点同纪律）。
+	for _, bad := range []string{"agent-type", "x-language", "chat-id", "session-id", "lang", "user-session-id"} {
 		if strings.Contains(signed, bad) {
 			t.Fatalf("%s 不得参与签名，SignedHeaders=%s", bad, signed)
 		}
@@ -268,6 +277,11 @@ func TestClassifyQuotaVsQueue(t *testing.T) {
 	}{
 		{"额度码 4291", 200, `{"text":"[DONE]","error_code":"InferHub.4291.200","error_msg":"free quota exhausted"}`, provider.ErrHardCredit},
 		{"额度措辞", 200, `{"error_code":"InferHub.x","error_msg":"insufficient quota for this model"}`, provider.ErrHardCredit},
+		// R166：积分账户耗尽（真实报文，HTTP 400）绝不能落 ErrBadParams，否则不冷却/不换号/降级链不触发。
+		{"积分耗尽 TM.00001050", 400, `{"error_code":"TM.00001050","error_msg":"您的积分已耗尽，请关注活动积分领取活动或者[升级套餐](https://console.huaweicloud.com/devcloud/)"}`, provider.ErrHardCredit},
+		{"积分耗尽中文措辞", 400, `{"error_code":"TM.xxx","error_msg":"您的积分已耗尽"}`, provider.ErrHardCredit},
+		// 码后接非数字的纪律（R75）：`TM.000010500` 不得被前缀误命中 ⇒ 不归 hard_credit（回落到 400 请求级）。
+		{"TM.000010500 不得命中", 400, `{"error_code":"TM.000010500","error_msg":"其他原因"}`, provider.ErrBadParams},
 		{"排队码 TM.00001041", 200, `{"error_code":"TM.00001041","error_msg":"排队中，请稍后"}`, provider.ErrSoftRate},
 		{"排队码 81111", 429, `{"error_code":"APIG.0308","error_msg":"81111 too many requests"}`, provider.ErrSoftRate},
 		{"独立 429", 200, `{"error_code":"TM.x","error_msg":"HTTP 429 rate limited"}`, provider.ErrSoftRate},
@@ -330,6 +344,56 @@ func TestStreamEmbeddedErrorCode(t *testing.T) {
 	}
 	if strings.Count(out, "data: [DONE]") != 1 {
 		t.Fatalf("必须恰好一个 [DONE]，实际:\n%s", out)
+	}
+}
+
+// TestStreamCreditExhaustedHint 积分账户耗尽（TM.00001050）流内同样要：
+// ① 归 ErrHardCredit（可换号 + 长冷却）；② 恢复说明**不得**写「UTC+8 自然日重置」。
+func TestStreamCreditExhaustedHint(t *testing.T) {
+	payload := `{"text":"[DONE]","error_code":"TM.00001050","error_msg":"您的积分已耗尽，请关注活动积分领取活动或者升级套餐"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data:"+payload+"\n")
+		_, _ = io.WriteString(w, "data:[DONE]\n")
+	}))
+	defer srv.Close()
+
+	c := NewWithBase(srv.URL)
+	rc, status, _, err := c.ChatStream(makeAuth("u1"), []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"x"}]}`))
+	if err != nil || status != 200 {
+		t.Fatalf("ChatStream status=%d err=%v", status, err)
+	}
+	defer rc.Close()
+
+	rec := httptest.NewRecorder()
+	_, serr := c.Stream(rec, rc, "codearts/deepseek-v4.1-flash")
+	if serr == nil {
+		t.Fatal("内嵌 error_code 必须返回错误")
+	}
+	se, ok := serr.(*StreamError)
+	if !ok {
+		t.Fatalf("错误类型 = %T, want *StreamError", serr)
+	}
+	if se.Kind() != provider.ErrHardCredit {
+		t.Fatalf("TM.00001050 必须归 ErrHardCredit，得到 %s", se.Kind())
+	}
+	if se.Status != http.StatusPaymentRequired {
+		t.Fatalf("合成状态码应为 402，得到 %d", se.Status)
+	}
+	msg := se.Error()
+	if strings.Contains(msg, "UTC+8") || strings.Contains(msg, "重置，预计") {
+		t.Fatalf("积分账户没有自动重置时刻，不得贴 benefit 重置提示：%s", msg)
+	}
+	if !strings.Contains(msg, "积分已耗尽") || !strings.Contains(msg, "不会自动重置") {
+		t.Fatalf("提示应指向领取活动积分/升级套餐：%s", msg)
+	}
+	// 客户端仍必须收到带真实错误码的 error 帧，且恰好一个 [DONE]。
+	out := rec.Body.String()
+	if !strings.Contains(out, "TM.00001050") {
+		t.Fatalf("客户端必须收到带错误码的 error 帧：\n%s", out)
+	}
+	if strings.Count(out, "data: [DONE]") != 1 {
+		t.Fatalf("必须恰好一个 [DONE]：\n%s", out)
 	}
 }
 
@@ -764,16 +828,10 @@ func TestUserResourceAuthFailureClassified(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestFetchModelsMergeAndBenefitSet 目录合并、日期后缀归一、视觉模型隐藏，
-// 且 benefit 集合只记**未改写**的 id。
+// 且 maas_type 判据按 builtin 优先（R143）。
 func TestFetchModelsMergeAndBenefitSet(t *testing.T) {
 	var builtinSigned string
 	mux := http.NewServeMux()
-	// benefit 目录挂在 BenefitBase 上：用同一台 server 模拟，只换 Client.BenefitBase。
-	mux.HandleFunc("/api/v1/gateway/config", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"result":{"models":[
-			{"model_id":"deepseek-v4.1-flash","model_name":"DeepSeek V4.1 Flash"},
-			{"model_id":"deepseek-v4-flash-0731","model_name":"DS V4 0731"}]}}`)
-	})
 	mux.HandleFunc("/v1/model/builtin", func(w http.ResponseWriter, r *http.Request) {
 		builtinSigned = SignedHeaderNames(r.Header.Get("Authorization"))
 		if got := r.Header.Get(HeaderAgentType); got != AgentTypePromptCenter {
@@ -791,7 +849,6 @@ func TestFetchModelsMergeAndBenefitSet(t *testing.T) {
 	defer srv.Close()
 
 	c := NewWithBase(srv.URL)
-	c.BenefitBase = srv.URL
 	models, err := c.FetchModels(makeAuth("u1"))
 	if err != nil {
 		t.Fatalf("FetchModels: %v", err)
@@ -812,9 +869,11 @@ func TestFetchModelsMergeAndBenefitSet(t *testing.T) {
 		t.Error("视觉模型必须隐藏")
 	}
 	// GLM-5.2 的窗口来自静态表，动态目录不返回窗口 ⇒ 合并后应补上。
+	// 取值见 R169：静态表已按上游 contextWindow.defaultLength 对齐到 300000
+	// （原值 202752 是参考实现手抄的旧快照）。
 	for _, m := range models {
-		if m.ID == "GLM-5.2" && m.ContextWindow != 202752 {
-			t.Errorf("GLM-5.2 窗口 = %d, want 202752（静态表补齐）", m.ContextWindow)
+		if m.ID == "GLM-5.2" && m.ContextWindow != 300000 {
+			t.Errorf("GLM-5.2 窗口 = %d, want 300000（静态表补齐）", m.ContextWindow)
 		}
 	}
 	// GET 的 Content-Type 属「未签名但必需的头」（协议表），故 SignedHeaders 里没有它。
@@ -825,19 +884,16 @@ func TestFetchModelsMergeAndBenefitSet(t *testing.T) {
 		t.Errorf("GET 请求的 content-type/agent-type 不得参与签名: %s", builtinSigned)
 	}
 
-	// benefit 集合：只记未改写 id。
-	ben := c.benefitModels()
-	if !ben["deepseek-v4.1-flash"] {
-		t.Error("deepseek-v4.1-flash 必须在 benefit 集合")
+	// 判据换成 builtin 优先（R143）：builtin 命中的模型一律不发 maas_type。
+	if got := c.maasTypeFor("GLM-5.2"); got != "" {
+		t.Errorf("builtin 命中的模型不得发 maas_type，得到 %q", got)
 	}
-	if ben["deepseek-v4-flash-0731"] {
-		t.Error("带日期后缀的 id 不得进 benefit 集合（后端是不同模型）")
+	if got := c.maasTypeFor("glm-5.3-flash"); got != "" {
+		t.Errorf("builtin 命中的 glm-5.3-flash 不得发 maas_type，得到 %q", got)
 	}
-	if ben["deepseek-v4-flash"] {
-		t.Error("无后缀的 deepseek-v4-flash 未被远端声明，不该由静态表之外的路径凭空加入")
-	}
-	if !c.isBenefitModel("deepseek-v4.1-flash") {
-		t.Error("isBenefitModel 应命中远端集合")
+	// maas 映射本渠道恒空（gatewayConfig 那条老 API 未实现，见 FetchModels 注释）。
+	if len(c.maasModels()) != 0 {
+		t.Errorf("maas 映射应恒空，得到 %v", c.maasModels())
 	}
 }
 
@@ -856,16 +912,23 @@ func TestFetchModelsFallsBackToStatic(t *testing.T) {
 	if len(models) != len(staticCatalog) {
 		t.Fatalf("应回退静态表 %d 条，得到 %d", len(staticCatalog), len(models))
 	}
-	if !c.isBenefitModel("glm-5.3-flash") {
-		t.Error("静态兜底 benefit 集合应生效")
+	// 目录全挂时**不得**凭静态名单发 maas_type（那份名单正是 4004.200 的来源，R143 已删）。
+	if got := c.maasTypeFor("glm-5.3-flash"); got != "" {
+		t.Errorf("目录全挂时不得凭静态名单发 maas_type，得到 %q", got)
 	}
 }
 
-// TestStaticModelsShape 静态表形状（ID 去重、窗口只填协议给的 5 条）。
+// TestStaticModelsShape 静态表形状（ID 去重、窗口与上游目录对齐）。
+//
+// R169（2026-11-18）把静态表从「协议明确给出的 9 条、其中 5 条带窗口」扩到
+// 上游目录实际下发的 16 条，窗口取 contextWindow.defaultLength（三档
+// 300k/600k/1M 的取默认档）。因此这里断言「全部条目都有窗口」——
+// 再留 0=未知的条目等于让面板显示空容量，与「对齐上游」的目标相反。
+// 窗口取值本身由 vision_test.go 的 TestStaticCatalogContextWindows 逐条锁死。
 func TestStaticModelsShape(t *testing.T) {
 	ms := StaticModels()
-	if len(ms) != 9 {
-		t.Fatalf("静态表 = %d 条, want 9", len(ms))
+	if len(ms) != 16 {
+		t.Fatalf("静态表 = %d 条, want 16（对齐上游目录）", len(ms))
 	}
 	seen := map[string]bool{}
 	withWindow := 0
@@ -881,8 +944,8 @@ func TestStaticModelsShape(t *testing.T) {
 			withWindow++
 		}
 	}
-	if withWindow != 5 {
-		t.Fatalf("有窗口的条目 = %d, want 5（协议只给了 5 条）", withWindow)
+	if withWindow != len(ms) {
+		t.Fatalf("有窗口的条目 = %d, want %d（静态表须与上游目录对齐）", withWindow, len(ms))
 	}
 }
 
@@ -1029,6 +1092,9 @@ func TestChatStreamBenefitHeaderAndRetry(t *testing.T) {
 	defer srv.Close()
 
 	c := NewWithBase(srv.URL)
+	// 前置：造出「首次带 maas_type」的状态。判据改成 builtin 优先后不再自动命中该模型（R143），
+	// 故这里显式写入 maas 映射；断言一字不改。
+	c.storeCatalog(nil, map[string]string{"deepseek-v4.1-flash": "benefit"}, nil)
 	rc, status, raw, err := c.ChatStream(makeAuth("u1"), []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"x"}]}`))
 	if err != nil {
 		t.Fatalf("ChatStream: %v", err)
@@ -1385,5 +1451,266 @@ func TestWriteAuthFileAndLoad(t *testing.T) {
 	raw := readFile(t, fp)
 	if !strings.Contains(raw, `"access_key_id": "AK9"`) {
 		t.Fatalf("落盘缺少 Extra 字段:\n%s", raw)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 8. maas_type 判据（R143）
+// ---------------------------------------------------------------------------
+
+// TestMaasTypeFollowsBuiltinCatalog 判据必须与官方 isCurrentModelBenefitType 同构
+// （2026-10-26 实读 .deb 26.10.0 的 extension.js）：
+//
+//	① builtin 目录命中的模型恒不发 maas_type —— 实测 deepseek-v4.1-flash 就在 builtin，
+//	   带 maas_type: benefit 回 4004.200、不带就正常出词（A/B 见 `docs/决议项.md` R143）；
+//	② 只出现在 gatewayConfig 的模型才发，且值取 channel 名（非恒定 "benefit"）；
+//	③ 两份目录都没有 ⇒ 不发（不猜，这是原 staticBenefit 的死因）。
+func TestMaasTypeFollowsBuiltinCatalog(t *testing.T) {
+	// ⚠️ 关键构造：both 模型**同时出现在两份目录里**。没有它，「builtin 优先」那行
+	// 是等价变异（去掉后测试仍绿）——第一版用例就是这么漏的，靠变异验证才发现。
+	maas := map[string]string{
+		"some-new":            "examination",
+		"deepseek-v4.1-flash": "benefit", // 与 builtin 重叠：必须被 builtin 压掉
+	}
+	builtin := map[string]bool{"deepseek-v4.1-flash": true, "GLM-5.2": true}
+
+	c := New()
+	// ③ 无目录证据 ⇒ 不发。
+	if got := c.maasTypeFor("deepseek-v4.1-flash"); got != "" {
+		t.Errorf("无目录证据时不得发 maas_type，得到 %q", got)
+	}
+	c.storeCatalog(nil, maas, builtin)
+	// ① builtin 优先：同一模型两份目录都有 ⇒ 必须不发（这是唯一能观测到优先级的用例）。
+	if got := c.maasTypeFor("deepseek-v4.1-flash"); got != "" {
+		t.Errorf("两份目录都列出时必须由 builtin 压掉 maas_type，得到 %q", got)
+	}
+	if got := c.maasTypeFor("GLM-5.2"); got != "" {
+		t.Errorf("builtin 命中的 GLM-5.2 必须不发 maas_type，得到 %q", got)
+	}
+	// ② 仅网关列出 ⇒ 发 channel 值。
+	if got := c.maasTypeFor("some-new"); got != "examination" {
+		t.Errorf("网关列出的模型应发 channel 值，得到 %q", got)
+	}
+}
+
+// TestPeekLackBenefit peek 兜底的单元测试。
+//
+// ⚠️ 刻意**不**构造「重试成功」的端到端断言：判据修好后本账号永不发 maas_type，
+// 该重试分支不可达；断言一个不会发生的行为等于测假设。这里只锁两件必然成立的事：
+//
+//	① 首个 data 帧命中 4004.200 ⇒ flip=true；
+//	② 未命中的首帧必须**逐字节回放**（否则正常对话会被吞掉一帧）。
+func TestPeekLackBenefit(t *testing.T) {
+	// ① 命中。
+	hit := io.NopCloser(strings.NewReader(
+		`data:{"error_code":"InferHub.4004.200","error_msg":"benefit not found"}` + "\n"))
+	if _, flip, err := peekLackBenefit(hit); err != nil || !flip {
+		t.Fatalf("命中 4004.200 应 flip=true，得到 flip=%v err=%v", flip, err)
+	}
+
+	// ② 未命中：首帧正文逐字节回放，且后续帧仍在。
+	src := `data:{"choices":[{"delta":{"content":"你好"},"index":0}]}` + "\n" +
+		`data:{"choices":[{"delta":{"content":"世界"},"index":0}]}` + "\n" +
+		"data: [DONE]\n"
+	rc, flip, err := peekLackBenefit(io.NopCloser(strings.NewReader(src)))
+	if err != nil || flip {
+		t.Fatalf("正文首帧不该 flip，得到 flip=%v err=%v", flip, err)
+	}
+	got, _ := io.ReadAll(rc)
+	if string(got) != src {
+		t.Errorf("回放必须逐字节一致\n got=%q\nwant=%q", string(got), src)
+	}
+
+	// 首帧就是 [DONE]（空流）：不 flip，且 [DONE] 必须回放。
+	empty := "data: [DONE]\n"
+	rc2, flip2, err2 := peekLackBenefit(io.NopCloser(strings.NewReader(empty)))
+	if err2 != nil || flip2 {
+		t.Fatalf("[DONE] 首帧不该 flip，得到 flip=%v err=%v", flip2, err2)
+	}
+	got2, _ := io.ReadAll(rc2)
+	if string(got2) != empty {
+		t.Errorf("[DONE] 必须回放，得到 %q", string(got2))
+	}
+}
+
+// TestUnusableModelHiddenFromCatalog 实测两例：deepseek-v4-pro 回 81009.404、
+// glm-5.3-flash 回 002002009。留在 /v1/models 里只会让客户端点了必错（R143）。
+func TestUnusableModelHiddenFromCatalog(t *testing.T) {
+	c := New()
+	c.markUnusable("deepseek-v4-pro", 0)
+	c.markUnusable("glm-5.3-flash", 0)
+	got := c.filterUsable([]provider.ModelInfo{
+		{ID: "deepseek-v4-pro"}, {ID: "glm-5.3-flash"}, {ID: "GLM-5.2"},
+	})
+	if len(got) != 1 || got[0].ID != "GLM-5.2" {
+		t.Fatalf("应只剩 GLM-5.2，得到 %v", got)
+	}
+
+	// 永久语义（2026-10-26 用户决定）：**不再有过期回归**，标了就一直在，
+	// 只有 ClearUnusable（重新登录）才清。
+
+	// 静态兜底同样被过滤：server 层目录为空时会回退它，不过滤就会把不可用模型塞回来。
+	for _, m := range c.staticModels() {
+		if m.ID == "deepseek-v4-pro" || m.ID == "glm-5.3-flash" {
+			t.Errorf("静态兜底也必须过滤不可用模型，却包含 %s", m.ID)
+		}
+	}
+}
+
+// TestUnusableModelRegex 判据必须覆盖实测的两类报文，且不误伤正常正文。
+func TestUnusableModelRegex(t *testing.T) {
+	for _, s := range []string{
+		`{"error_code":"InferHub.ModelArts.81009.404","error_msg":"Invalid model."}`,
+		`{"error_code":"InferHub.002002009.404","error_msg":"The model is not registered, please request other model"}`,
+	} {
+		if !reUnusableModel.MatchString(s) {
+			t.Errorf("应命中不可用判据: %s", s)
+		}
+	}
+	// 正常正文里出现「model」字样不该命中。
+	for _, s := range []string{
+		`{"choices":[{"delta":{"content":"this model is great"}}]}`,
+		`{"error_code":"InferHub.4291.200","error_msg":"quota exhausted"}`,
+	} {
+		if reUnusableModel.MatchString(s) {
+			t.Errorf("不得误伤: %s", s)
+		}
+	}
+}
+
+// TestUnusableIsPersistent 摘除必须落盘且**不自动过期**（用户 2026-10-26 决定改永久，
+// 取代原 6h 窗口）：81009.404/002002009 是账号权限结论，不会自己好，窗口语义只会每 6 小时
+// 向用户暴露一次必错选项。
+func TestUnusableIsPersistent(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "state-codearts.json")
+	c := New()
+	c.UnusableFile = fp
+
+	c.markUnusable("deepseek-v4-pro", 0) // 0 = 永久
+	if !c.isUnusable("deepseek-v4-pro") {
+		t.Fatal("标记后应立即可见")
+	}
+
+	// 换一个全新 Client（模拟重启）读同一文件：摘除必须还在。
+	c2 := New()
+	c2.UnusableFile = fp
+	if !c2.isUnusable("deepseek-v4-pro") {
+		t.Error("重启后摘除必须仍然生效（持久化到 state 文件）")
+	}
+	if c2.isUnusable("GLM-5.2") {
+		t.Error("未标记的模型不得被误伤")
+	}
+
+	// 显式清空（重新登录路径）。
+	c2.ClearUnusable()
+	if c2.isUnusable("deepseek-v4-pro") {
+		t.Error("清空后应恢复可见")
+	}
+	c3 := New()
+	c3.UnusableFile = fp
+	if c3.isUnusable("deepseek-v4-pro") {
+		t.Error("清空必须落盘：新进程不得再读到旧记录")
+	}
+}
+
+// TestUnusableSurvivesCorruptState 状态文件损坏时不得 panic，也不得凭残缺数据摘除。
+func TestUnusableSurvivesCorruptState(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "state-codearts.json")
+	if err := os.WriteFile(fp, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New()
+	c.UnusableFile = fp
+	if c.isUnusable("deepseek-v4-pro") {
+		t.Error("损坏文件不得被当作有效摘除记录")
+	}
+	c.markUnusable("glm-5.3-flash", 0)
+	if !c.isUnusable("glm-5.3-flash") {
+		t.Error("损坏后应能正常重建")
+	}
+}
+
+// TestUnusableNotTriggeredByTransientErrors 判据**绝不误伤**可用模型：
+// 只有上游明确回「这个模型对本账号不存在/未注册」才标记，网络与临时故障一律不标记。
+//
+// 这是用户 2026-10-26 担心的点（「网络抖动会不会把 deepseek-v4.1-flash 误判成不可用？」），
+// 故用真实 Stream 路径端到端验证，而不是只测正则。
+func TestUnusableNotTriggeredByTransientErrors(t *testing.T) {
+	// 上游回 HTTP 200 + 流内 error 帧，但都是**临时性**故障。
+	cases := []struct{ code, msg, why string }{
+		{"InferHub.429", "too many requests", "429 限流"},
+		{"InferHub.4291.200", "quota exhausted", "额度用尽（账号级，不是模型不存在）"},
+		{"InferHub.500", "internal server error", "上游 5xx"},
+		{"InferHub.503", "service unavailable, please try again", "上游 503"},
+		{"InferHub.504", "gateway timeout", "上游超时"},
+		{"TM.00001041", "system busy, please retry later", "排队繁忙"},
+		{"81111", "service busy", "繁忙"},
+		{"InferHub.ModelArts.4004.401", "model overloaded, retry later", "模型过载（临时）"},
+		{"APIG.0308", "The throttling threshold has been reached", "网关限流"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				frame := `{"error_code":"` + tc.code + `","error_msg":"` + tc.msg + `"}`
+				_, _ = io.WriteString(w, "data:"+frame+"\n\ndata: [DONE]\n\n")
+			}))
+			defer srv.Close()
+
+			c := NewWithBase(srv.URL)
+			rc, _, _, err := c.ChatStream(makeAuth("u1"),
+				[]byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"x"}],"stream":true}`))
+			if err != nil {
+				// ChatStream 在 peek 阶段可能直接报错，同样不算标记。
+				if c.isUnusable("deepseek-v4.1-flash") {
+					t.Fatalf("%s：%v 期间不得标记模型不可用", tc.why, err)
+				}
+				return
+			}
+			defer rc.Close()
+			if got, _ := io.ReadAll(rc); len(got) == 0 {
+				t.Logf("%s：空响应", tc.why)
+			}
+			_, _ = c.Stream(httptest.NewRecorder(),
+				strings.NewReader(`data:{"error_code":"`+tc.code+`","error_msg":"`+tc.msg+`"}`+"\n\ndata: [DONE]\n\n"),
+				"deepseek-v4.1-flash")
+			if c.isUnusable("deepseek-v4.1-flash") {
+				t.Fatalf("%s（%s %s）把可用模型误标成不可用", tc.why, tc.code, tc.msg)
+			}
+		})
+	}
+}
+
+// TestUnusableNotClobberedByPoolSave 回归：摘除记录**不得**被同目录的账号状态写入抹掉。
+//
+// 线上实测 2026-10-26：摘除记录写进 data/state-codearts.json 的 unusable_models 键，
+// 但只要 pool 发生一次保存（签到/积分刷新/冷却），pool.saveLocked 就用
+// json.MarshalIndent(整个 stateFile) 整文件覆写，它不认识这个键 ⇒ 记录消失、
+// 被摘除的模型重新出现在 /v1/models。
+//
+// 单机单测当时是绿的，因为测试里只有 Client 一个写入者，没有 pool 参与——
+// 这正是「测了但没测到真实竞争」的典型。故本测试**必须**让两个写入者都上场。
+func TestUnusableNotClobberedByPoolSave(t *testing.T) {
+	dir := t.TempDir()
+	poolFp := filepath.Join(dir, "state-codearts.json")
+
+	// 两个写入者用**各自**的文件（修法 A）：pool 管账号状态，Client 管模型摘除。
+	c := New()
+	c.UnusableFile = filepath.Join(dir, "models-codearts.json")
+
+	c.markUnusable("deepseek-v4-pro", 0)
+
+	// 模拟 pool 保存账号状态（这一步在旧实现里会覆写整个 state 文件）。
+	p := pool.New(poolFp)
+	p.Add(&auth.Auth{UID: "u1"})
+	p.SetCreditDetail("u1", 100, 0, 0, time.Now()) // 内部 saveLocked → 整文件覆写
+
+	// 摘除记录必须仍在，且**换进程也读得到**。
+	c2 := New()
+	c2.UnusableFile = c.UnusableFile
+	if !c2.isUnusable("deepseek-v4-pro") {
+		t.Fatal("pool 保存账号状态后，模型摘除记录被抹掉了（两个写入者共用了同一个文件）")
 	}
 }

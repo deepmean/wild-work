@@ -45,8 +45,20 @@ func BenefitResetAt(now time.Time) time.Time {
 }
 
 // BenefitResetHint 生成人类可读的额度重置说明（含「预计」二字，见上）。
+//
+// ⚠️ 只能用于 **benefit 免费额度**（`4291`）：积分账户（`TM.00001050`）靠「领取活动积分」
+// 入账，**没有**自动重置这回事 ⇒ 那个池子的说明走 CreditExhaustedHint（R166）。
 func BenefitResetHint(now time.Time) string {
 	return "免费额度按 UTC+8 自然日重置，预计 " + BenefitResetAt(now).Format("2006-01-02 15:04") + "（UTC+8）恢复"
+}
+
+// CreditExhaustedHint 积分账户耗尽的说明（**不含**任何重置时刻）。
+//
+// 为什么不能复用 BenefitResetHint：上游报文（`TM.00001050`）只给了「请关注活动积分领取活动
+// 或者升级套餐」，没有任何自动恢复时刻。按 UTC+8 自然日推算对积分账户是**编造**
+// （R49「只透传上游声明，绝不编造」）——benefit 额度是 platform 按日发的，积分是本用户去活动页领的。
+func CreditExhaustedHint() string {
+	return "该账号积分已耗尽，需领取活动积分或升级套餐后恢复（积分不会自动重置）"
 }
 
 // BenefitDay 返回 UTC+8 自然日标识（YYYY-MM-DD）——额度是按日重置，不是滚动窗口。
@@ -56,18 +68,27 @@ func BenefitDay(now time.Time) string { return now.In(benefitLoc).Format("2006-0
 // 流内嗅探 / 归一
 // ---------------------------------------------------------------------------
 
-// streamTap 逐行处理上游 SSE：DONE 归一、内嵌错误帧转标准 error 帧、model 回填。
+// streamTap 逐行处理上游 SSE：DONE 归一、内嵌错误帧转标准 error 帧、model 回填、
+// DSML 文本转 tool_calls（R144）。
 type streamTap struct {
 	src     *bufio.Reader
 	model   string
 	pending []byte
 	// errPayload 最后一帧错误（**转化后**的标准 error 帧载荷）；空串 = 无错误。
 	errPayload string
+	// dsml 流式 DSML 过滤器（R144）：仅 DSML 模型启用，其它为 nil（零开销）。
+	dsml *dsmlStreamFilter
 }
 
 // newStreamTap 包装读取流。
 func newStreamTap(r io.Reader, model string) *streamTap {
-	return &streamTap{src: bufio.NewReaderSize(r, 64*1024), model: strings.TrimSpace(model)}
+	t := &streamTap{src: bufio.NewReaderSize(r, 64*1024), model: strings.TrimSpace(model)}
+	// DSML 模型（deepseek-v4-flash/pro）的 delta.content 是工具调用文本，
+	// 需在转发前转换；其它模型不启用，保持原有逐字节透传行为。
+	if isDSMLModel(bareModelName(t.model)) {
+		t.dsml = &dsmlStreamFilter{}
+	}
+	return t
 }
 
 // Read 一次吐出一段（保证 SSE 行边界完整）。
@@ -119,10 +140,59 @@ func (t *streamTap) transform(line []byte) []byte {
 		t.errPayload = frame
 		return []byte("data: " + frame + "\n")
 	}
+	// R144：DSML 模型的 delta.content 是工具调用文本，需转换后再下发。
+	// applyDSML 就地改写 obj 的 delta.content，并返回需追加的工具调用帧。
+	extra := t.applyDSML(obj)
+	if extra != "" {
+		// obj 已被改写，必须重新序列化，不能用原 payload。
+		if b, err := json.Marshal(obj); err == nil {
+			payload = string(b)
+		}
+	}
 	if t.model != "" {
 		payload = string(rewriteModelLine([]byte(payload), t.model))
 	}
-	return []byte("data: " + payload + "\n")
+	return []byte("data: " + payload + "\n" + extra)
+}
+
+// applyDSML 就地改写本帧的 delta.content，返回需要**额外追加**的一行 SSE（工具调用帧）。
+// 返回空串 = 无额外帧，调用方沿用原 payload。
+//
+// 三种情况：
+//   - t.dsml == nil（非 DSML 模型）：立即返回空串，零开销。
+//   - 透传态：把 content 换成过滤器放行的文本（通常相等）。
+//   - 块闭合：content 置空，返回 tool_calls 帧。
+func (t *streamTap) applyDSML(obj map[string]any) string {
+	if t.dsml == nil {
+		return ""
+	}
+	choices, _ := obj["choices"].([]any)
+	if len(choices) == 0 {
+		return ""
+	}
+	ch, _ := choices[0].(map[string]any)
+	if ch == nil {
+		return ""
+	}
+	delta, _ := ch["delta"].(map[string]any)
+	if delta == nil {
+		return ""
+	}
+	content, _ := delta["content"].(string)
+	// 无内容且过滤器不在中间态：本帧与 DSML 无关，原样放行。
+	if content == "" && t.dsml.headProbe == "" && !t.dsml.inBlock {
+		return ""
+	}
+	text, frame := t.dsml.feed(content)
+	delta["content"] = text
+	if frame == nil {
+		return ""
+	}
+	b, err := json.Marshal(frame)
+	if err != nil {
+		return ""
+	}
+	return "data: " + string(b) + "\n"
 }
 
 // errorFrameOf 判定该帧是否是「HTTP 200 内嵌业务错误」，是则返回标准 error 帧载荷。
@@ -211,12 +281,18 @@ func rewriteModelLine(line []byte, model string) []byte {
 	}
 }
 
-// newStreamError 构造流内业务错误（额度类附 UTC+8 重置提示）。
+// newStreamError 构造流内业务错误（额度类附恢复说明，按池子分支）。
 func newStreamError(payload string, now time.Time) *StreamError {
 	status := statusOfPayload(payload)
 	e := &StreamError{Status: status, Body: payload}
 	if Classify(status, payload) == provider.ErrHardCredit {
-		e.hint = BenefitResetHint(now)
+		// 两种池子的恢复方式不同：benefit 免费额度按 UTC+8 自然日重置（可推算，标「预计」）；
+		// 积分账户靠领取活动积分入账，没有可推算的恢复时刻（R166）。
+		if reCreditExhausted.MatchString(payload) {
+			e.hint = CreditExhaustedHint()
+		} else {
+			e.hint = BenefitResetHint(now)
+		}
 	}
 	return e
 }
@@ -234,6 +310,10 @@ func (c *Client) Stream(w http.ResponseWriter, r io.Reader, model string) (map[s
 	var usage map[string]any
 	err := upstream.StreamCapture(w, tap, func(u map[string]any) { usage = u })
 	if tap.errPayload != "" {
+		// 上游明确说这个模型本账号用不了 ⇒ 进摘除窗口（R143），面板不再列出它。
+		if reUnusableModel.MatchString(tap.errPayload) {
+			c.markUnusable(bareModelName(model), 0)
+		}
 		return usage, newStreamError(tap.errPayload, time.Now())
 	}
 	return usage, err
@@ -248,10 +328,19 @@ func (c *Client) Aggregate(r io.Reader, model string) (map[string]any, error) {
 	tap := newStreamTap(r, model)
 	resp, err := upstream.Aggregate(tap)
 	if tap.errPayload != "" {
+		// 上游明确说这个模型本账号用不了 ⇒ 进摘除窗口（R143）。
+		if reUnusableModel.MatchString(tap.errPayload) {
+			c.markUnusable(bareModelName(model), 0)
+		}
 		return nil, newStreamError(tap.errPayload, time.Now())
 	}
 	if err != nil {
 		return nil, err
+	}
+	// R144：DSML 模型的 content 是 <|DSML|tool_calls> 文本而非标准 tool_calls，
+	// 这里转回来，否则客户端收不到工具调用（实测见决议 R144）。
+	if resp != nil {
+		parseDSMLResponse(resp)
 	}
 	if model != "" {
 		resp["model"] = model

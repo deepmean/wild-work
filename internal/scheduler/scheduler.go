@@ -45,8 +45,32 @@ type Config struct {
 	// WorkBuddy 国际版使用该模式。
 	ActivitiesOnly bool
 
+	// FollowGlobalCheckin 表示本渠道的签到时刻**跟随面板全局配置**（config.schedule.checkin_times）。
+	// 只有它为 true 的调度器才会被 App.SetCheckinTimes 热更新。
+	//
+	// 为什么需要这个标记（issue #210）：旧实现无条件把全局时刻广播给**所有**调度器，于是
+	//   ① 显式配成 []int{} 的渠道（qwenwork/cline/comate/oczen/kilo/zcode）一旦用户改过一次
+	//      签到时间，就获得了签到时刻，从此每天空跑必然失败的签到并把面板染红；
+	//   ② Qoder 双区的固定 10:00 窗口（上游活动开放时刻，见 main.go 的 qoderCheckinMinute）
+	//      会被用户的 09:00/21:00 覆盖掉，起点跑到活动创建之前。
+	// 「有没有签到时刻」不足以区分这两者——qodercn 有固定时刻但不该跟随全局。
+	// MultiCheckinPerDay 声明本渠道一天有多次独立签到（如 Loomy 宠物打工按档位
+	// 发放，一天可领 3 档）。为 true 时不做「当日任一时段达成即跳过后续时段」的
+	// 跨时间点去重，仍按「日+时段」各自独立；同时段内的按账号去重照常生效。
+	// 默认 false（绝大多数渠道一天只有一次签到活动）。
+	MultiCheckinPerDay bool
+
+	FollowGlobalCheckin bool
+
 	// Ledger 积分流水记账器（非 nil 时签到后余额刷新触发差分记账）。
 	Ledger *ledger.Ledger
+
+	// ExpiringDays 面板「临期额度」的展示窗口（自然日，1/2/7，默认 1 = 今日到期）。
+	//
+	// 它是**纯展示口径**（见 R112b），与选号完全无关：本渠道签到后刷新余额时用它
+	// 算出 expiring 写回 pool，使面板能立刻反映新窗口（不必等到下一次积分自动刷新）。
+	// 0 = 用 provider.ExpiringDays（默认 1），供旧测试/未接线的渠道兼容。
+	ExpiringDays int
 }
 
 // Scheduler 调度器。
@@ -67,6 +91,17 @@ type Scheduler struct {
 	// 用「日+时段」而非「日」作键：本工具允许一天多个签到时间（如 09:00/21:00），
 	// 若只按日标记，早间签到成功会连带吞掉晚间时段。
 	checkinDone map[string]bool
+	// accountCheckinDone 当日「某账号在某时段」已签到完成的集合，
+	// 键为 "YYYY-MM-DD@起始分钟数@uid"。一个时段内只要还有别的账号 retryable，
+	// 整批就会在窗口内逐分钟重试；此前会把整批账号重新打一遍，已到账的账号
+	// 因此收到重复签到请求。此集合让重试只落到尚未达成的账号上。
+	// 与 checkinDone（时段级，决定整个时段是否还要重试）是两层不同的判据。
+	accountCheckinDone map[string]bool
+	// accountDayDone 当日「某账号」已签到完成的集合，键为 "YYYY-MM-DD@uid"。
+	// 面板允许配多个签到时间（如 09:00/21:00），按「日+时段」作键会让早间
+	// 成功后晚间再打一次供应商。按日去重：当天任一时段达成后，后续时段全跳过。
+	// 与 accountCheckinDone（时段级）分层：本集合管跨时间点，那一个管同时段重试。
+	accountDayDone map[string]bool
 }
 
 // New 构建。
@@ -93,7 +128,13 @@ func New(cfg Config) *Scheduler {
 	if cfg.KeepaliveHours == nil {
 		cfg.KeepaliveHours = []int{22}
 	}
-	return &Scheduler{cfg: cfg, wake: make(chan struct{}, 1), checkinDone: map[string]bool{}}
+	return &Scheduler{
+		cfg:                cfg,
+		wake:               make(chan struct{}, 1),
+		checkinDone:        map[string]bool{},
+		accountCheckinDone: map[string]bool{},
+		accountDayDone:     map[string]bool{},
+	}
 }
 
 // schedule 返回当前签到分钟/保活小时配置的副本。
@@ -297,9 +338,14 @@ func exactSlot(ch []int, minute int) (int, bool) {
 // 配置时刻 + 窗口重试区间内的每一分钟。nextFireMinutes 只能按给定分钟集算最近触发点，
 // 若只给配置时刻，窗口内就不会醒过来重试。
 // 已完成的时段（当日已领到）不再展开，避免白醒与面板「下次签到」显示成 10:01。
+// 当日所有账号都已签到完成时（且非「一天多次」渠道）整个列表为空——后续时间点
+// 不该再打供应商，面板「下次签到」也应直接显示明天。
 func (s *Scheduler) fireMinutes(ch []int) []int {
 	until := s.retryUntil()
 	out := make([]int, 0, len(ch))
+	if s.allAccountsDayDone() {
+		return out
+	}
 	for _, start := range ch {
 		if until > 0 && s.checkinSlotDone(start) {
 			continue // 该时段当日已完成：连同起点一起跳过（下次触发交给明天）
@@ -363,6 +409,80 @@ func slotKey(now time.Time, startMinute int) string {
 	return fmt.Sprintf("%s@%d", now.Format("2006-01-02"), startMinute)
 }
 
+// accountCheckinSlotDone 某账号在某时段当日是否已签到达成。
+func (s *Scheduler) accountCheckinSlotDone(startMinute int, uid string) bool {
+	key := accountSlotKey(time.Now(), startMinute, uid)
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+	return s.accountCheckinDone[key]
+}
+
+// markAccountCheckinSlotDone 标记某账号在某时段当日签到成功。
+// 清理沿用与 markSlotDone 相同的保留窗口（今天与昨天）。
+func (s *Scheduler) markAccountCheckinSlotDone(startMinute int, uid string) {
+	key := accountSlotKey(time.Now(), startMinute, uid)
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+	s.accountCheckinDone[key] = true
+	prefix := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	for k := range s.accountCheckinDone {
+		// 键形如 "YYYY-MM-DD@start@uid"，前 10 位为日期。
+		if len(k) >= 10 && k[:10] < prefix {
+			delete(s.accountCheckinDone, k)
+		}
+	}
+}
+
+func accountSlotKey(now time.Time, startMinute int, uid string) string {
+	return fmt.Sprintf("%s@%d@%s", now.Format("2006-01-02"), startMinute, uid)
+}
+
+// accountDayCheckinDone 某账号当日是否已在任一时段签到达成。
+func (s *Scheduler) accountDayCheckinDone(uid string) bool {
+	key := fmt.Sprintf("%s@%s", time.Now().Format("2006-01-02"), uid)
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+	return s.accountDayDone[key]
+}
+
+// markAccountDayCheckinDone 标记某账号当日签到完成，并清理过期条目。
+func (s *Scheduler) markAccountDayCheckinDone(uid string) {
+	now := time.Now()
+	key := fmt.Sprintf("%s@%s", now.Format("2006-01-02"), uid)
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+	s.accountDayDone[key] = true
+	prefix := now.AddDate(0, 0, -1).Format("2006-01-02")
+	for k := range s.accountDayDone {
+		if len(k) >= 10 && k[:10] < prefix {
+			delete(s.accountDayDone, k)
+		}
+	}
+}
+
+// allAccountsDayDone 当日是否所有账号都已签到达成（用于面板「下次签到」与
+// Run 循环的触发点计算）。暂停签到的账号视为已达成——它们本就不该收到请求。
+// 空池返回 false：没有账号时不该把下次签到算成「已完成」而停摆。
+func (s *Scheduler) allAccountsDayDone() bool {
+	// 一天多次签到的渠道不适用按日去重，不能把它的后续时段从触发点里剔掉。
+	if s.cfg.MultiCheckinPerDay {
+		return false
+	}
+	list := s.cfg.Pool.List()
+	if len(list) == 0 {
+		return false
+	}
+	for _, st := range list {
+		if st.CheckinDisabled {
+			continue
+		}
+		if !s.accountDayCheckinDone(st.UID) {
+			return false
+		}
+	}
+	return true
+}
+
 // retryWindowOpen 报告当前分钟落在哪个签到时段的窗口重试区间内（无则返回 -1,false）。
 // Run 循环用它把「窗口内重试」与「整点首次触发」区分开，以便正确维护完成状态。
 func (s *Scheduler) retryWindowOpen(minute int) (int, bool) {
@@ -395,9 +515,17 @@ type CheckinResult struct {
 	Msg       string `json:"msg"`
 	Remain    int64  `json:"remain"`
 	HasRemain bool   `json:"has_remain"`
+	// Paused 本次签到因账号级「暂停签到」而未向供应商发起请求。
+	// 与失败区分：面板/toast 显示「已暂停」而不是「签到失败」，批量统计不计入失败。
+	Paused bool `json:"paused,omitempty"`
 	// Retryable 报告本次签到未达成（no_campaign/error 等），应在当日窗口内继续重试。
 	// 仅由支持结构化结果的渠道（provider.CheckinReporter）给出；其它渠道恒为 false。
 	Retryable bool `json:"retryable"`
+
+	// checkinDone 签到动作本身是否达成（claimed/already/非结构化成功）。
+	// 与 OK 分离：OK 还会被后续的余额查询失败改写成 false，但那种情况下签到
+	// 已经到账，重试窗口内不该再向供应商发第二次签到请求。仅内部使用，不序列化。
+	checkinDone bool
 }
 
 // RunCheckinNow 立即对所有账号执行签到 + 余额刷新 + 解冻。
@@ -408,12 +536,33 @@ func (s *Scheduler) RunCheckinNow() {
 }
 
 // runCheckin 签到批次主逻辑；start>=0 时按结果决定是否标记该时段完成。
+//
+// 自动批次（start>=0）在重试窗口内只重打「本时段尚未签到达成」的账号：
+// 一个时段里只要还有某账号 retryable，整批就会逐分钟重试，已到账的账号
+// 不该跟着再收一次签到请求。手动签到（start<0，面板「签到全部」）不受此限，
+// 用户显式点击就是要把所有账号重新打一遍。
 func (s *Scheduler) runCheckin(start int) {
 	name := s.name()
 	log.Printf("checkin batch start platform=%s accounts=%d slot=%d", name, len(s.cfg.Pool.List()), start)
 	retryable := 0
 	for _, st := range s.cfg.Pool.List() {
+		// 跨时间点去重只对「一天一次签到」的渠道生效。Loomy 这类一天多次的
+		// 渠道（MultiCheckinPerDay）仍按「日+时段」各自独立，避免漏领后续档位。
+		dayDone := !s.cfg.MultiCheckinPerDay && s.accountDayCheckinDone(st.UID)
+		if start >= 0 && (dayDone || s.accountCheckinSlotDone(start, st.UID)) {
+			log.Printf("checkin skip platform=%s uid=%s slot=%d already done today", name, st.UID, start)
+			continue
+		}
 		r := s.checkinOne(st.UID)
+		if start >= 0 && r.checkinDone {
+			// 同时段去重对所有渠道生效：已到账的账号不该在窗口内被重打。
+			s.markAccountCheckinSlotDone(start, st.UID)
+			if !s.cfg.MultiCheckinPerDay {
+				// 跨时间点去重只对「一天一次」渠道生效；Loomy 这类按档发放的
+				// 渠道要保留后续时段，否则档位只领第一档。
+				s.markAccountDayCheckinDone(st.UID)
+			}
+		}
 		if r.Retryable {
 			retryable++
 		}
@@ -441,13 +590,48 @@ func (s *Scheduler) CheckinAccount(uid string) (CheckinResult, error) {
 	return s.checkinOne(uid), nil
 }
 
-// finishCheckin 统一收尾：记录签到状态并上报观察者。
-// ActivitiesOnly 渠道跳过这两步（无签到语义，且需对用户透明）。
-func (s *Scheduler) finishCheckin(uid string, r CheckinResult) CheckinResult {
-	if !s.cfg.ActivitiesOnly {
-		s.cfg.Pool.RecordCheckin(uid, r.OK, r.Msg)
-		s.notifyCheckin(r)
+// SetExpiringDays 运行中更新临期展示窗口（自然日，1/2/7）。
+// 改变只影响**之后的**签到/刷新写回值；已写入 pool 的 expiring 由下一次
+// 积分刷新（App.SetExpiringDays 会立即刷一轮）重算，因此这里不主动触发刷新。
+func (s *Scheduler) SetExpiringDays(days int) {
+	s.mu.Lock()
+	s.cfg.ExpiringDays = days
+	s.mu.Unlock()
+}
+
+// expiringDays 当前临期展示窗口（0 表示未配置 ⇒ 用 provider 默认值）。
+func (s *Scheduler) expiringDays() int {
+	s.mu.Lock()
+	d := s.cfg.ExpiringDays
+	s.mu.Unlock()
+	if d <= 0 {
+		return provider.ExpiringDays
 	}
+	return d
+}
+
+// ExpiringDays 当前临期展示窗口（面板/测试读回用；未配置时回 provider 默认值）。
+func (s *Scheduler) ExpiringDays() int { return s.expiringDays() }
+
+// FollowsGlobalCheckin 本渠道的签到时刻是否跟随面板全局配置（决定 SetCheckinTimes 是否推送）。
+func (s *Scheduler) FollowsGlobalCheckin() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.FollowGlobalCheckin
+}
+
+// finishCheckin 统一收尾：记录签到状态并上报观察者。
+// 两种情况跳过这两步：
+//   - ActivitiesOnly：无签到语义，需对用户透明（WorkBuddy 国际版）；
+//   - 本渠道没有签到时刻（R39 的显式空切片）：根本没有签到任务，把它必然失败的
+//     DailyCheckin 桩当成「签到失败」落盘，正是 issue #210 的红标来源。
+//     判据取自配置本身，渠道侧无需改动；即使被外部误调 RunCheckinNow 也不会污染面板。
+func (s *Scheduler) finishCheckin(uid string, r CheckinResult) CheckinResult {
+	if s.cfg.ActivitiesOnly || len(s.CheckinMinutes()) == 0 {
+		return r
+	}
+	s.cfg.Pool.RecordCheckin(uid, r.OK, r.Msg)
+	s.notifyCheckin(r)
 	return r
 }
 
@@ -458,6 +642,14 @@ func (s *Scheduler) checkinOne(uid string) CheckinResult {
 	a := s.cfg.Pool.AuthByUID(uid)
 	if a == nil {
 		return s.finishCheckin(uid, CheckinResult{UID: uid, Msg: "unknown account", Retryable: true})
+	}
+	// 账号级「暂停签到」门禁：所有签到路径（定时批次、手动单账号、批量）都经
+	// checkinOne，在这里统一拦截才不会出现某条路径绕过。暂停期间不碰供应商，
+	// 也不记签到状态/不标完成（Paused=True、Retryable=False、checkinDone=False）。
+	// 与 Disabled（路由停用）分离：那只影响 API 选号，这里只停签到。
+	if st, ok := s.cfg.Pool.Status(uid); ok && st.CheckinDisabled {
+		log.Printf("checkin paused platform=%s uid=%s", name, uid)
+		return CheckinResult{UID: uid, Msg: "已暂停签到", Paused: true}
 	}
 	// ⚠️「无凭据」判定**不能只看 refresh token**（2026-10-17 修）。
 	//
@@ -536,6 +728,9 @@ func (s *Scheduler) checkinOne(uid string) CheckinResult {
 			r.Msg = "活跃保活"
 		}
 	}
+	// 签到动作本身的达成快照：此时 r.OK 尚未被下面的余额查询失败改写。
+	// 供自动批次的重试窗口做按账号去重——已到账的账号不再重发签到请求。
+	r.checkinDone = r.OK && !r.Retryable
 	// 无论签到成败都查余额（已签到等业务错误下余额刷新仍有效）。
 	// 用 Detail 而非 UserResource：一次请求同时拿到可消耗余额与不可消耗额度小计。
 	usable, items, rerr := s.cfg.Upstream.UserResourceDetail(a)
@@ -558,9 +753,10 @@ func (s *Scheduler) checkinOne(uid string) CheckinResult {
 	} else {
 		_, unusable := provider.Summarize(items)
 		// 临期额度（仅展示）与最早到期时刻（Pick 排序键）同一份 items。
-		// 阈值固定 provider.ExpiringDays，R112 起不再可配。
+		// 窗口取调度器配置（config.schedule.expiring_days，默认 1 天，R112b），
+		// 与 App.creditSnapshot 同源；不参与选号。
 		now := time.Now()
-		expiring := provider.ExpiringWithinDays(items, provider.ExpiringDays, now)
+		expiring := provider.ExpiringWithinDays(items, s.expiringDays(), now)
 		earliest, _ := provider.EarliestExpire(items, now)
 		r.Remain, r.HasRemain = usable, true
 		log.Printf("checkin credits platform=%s uid=%s remain=%d expiring=%d unusable=%d earliest=%v", name, uid, usable, expiring, unusable, earliest)
@@ -649,13 +845,19 @@ func (s *Scheduler) refreshForCheckin(a *auth.Auth, uid string) error {
 	if s.refreshOverride != nil { // 仅测试注入
 		return s.refreshOverride(a, uid)
 	}
-	if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+	// 单飞：签到与请求路径/保活/credit 循环并发，同账号并发刷新会互相作废 refresh_token。
+	if err := provider.RefreshOnce(a, func() error {
+		if rerr := s.cfg.Upstream.RefreshToken(a); rerr != nil {
+			return rerr
+		}
+		if serr := a.SaveAtomic(); serr != nil {
+			log.Printf("refresh save failed platform=%s uid=%s err=%v", name, uid, serr)
+			return fmt.Errorf("refresh save: %w", serr)
+		}
+		return nil
+	}); err != nil {
 		log.Printf("refresh failed platform=%s uid=%s err=%v", name, uid, err)
 		return err
-	}
-	if err := a.SaveAtomic(); err != nil {
-		log.Printf("refresh save failed platform=%s uid=%s err=%v", name, uid, err)
-		return fmt.Errorf("refresh save: %w", err)
 	}
 	log.Printf("refresh success platform=%s uid=%s expires_at=%d", name, uid, a.ExpiresAt)
 	return nil
@@ -680,7 +882,17 @@ func (s *Scheduler) RunKeepaliveNow() {
 			continue
 		}
 		log.Printf("refresh start platform=%s uid=%s reason=keepalive", name, st.UID)
-		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+		// 单飞：保活与请求路径/签到/credit 循环并发，同账号并发刷新会互相作废 refresh_token。
+		// saveErr 由真正执行刷新的那个 goroutine 写入；等待者不执行 fn，其 saveErr 保持 nil
+		// 是正确语义 —— 落盘已由执行者完成。
+		var saveErr error
+		if err := provider.RefreshOnce(a, func() error {
+			if rerr := s.cfg.Upstream.RefreshToken(a); rerr != nil {
+				return rerr
+			}
+			saveErr = a.SaveAtomic()
+			return nil
+		}); err != nil {
 			log.Printf("refresh failed platform=%s uid=%s err=%v", name, st.UID, err)
 			var ue *provider.Error
 			if errors.As(err, &ue) && ue.Kind == provider.ErrSessionDead {
@@ -690,9 +902,9 @@ func (s *Scheduler) RunKeepaliveNow() {
 			s.notifyRefresh(st.UID, false, err.Error())
 			continue
 		}
-		if err := a.SaveAtomic(); err != nil {
-			log.Printf("refresh save failed platform=%s uid=%s err=%v", name, st.UID, err)
-			s.notifyRefresh(st.UID, false, "refresh save: "+err.Error())
+		if saveErr != nil {
+			log.Printf("refresh save failed platform=%s uid=%s err=%v", name, st.UID, saveErr)
+			s.notifyRefresh(st.UID, false, "refresh save: "+saveErr.Error())
 			continue
 		}
 		log.Printf("refresh success platform=%s uid=%s expires_at=%d", name, st.UID, a.ExpiresAt)

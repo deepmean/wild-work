@@ -22,15 +22,20 @@ import (
 	"wild-work/internal/backuplink"
 	"wild-work/internal/cdp"
 	"wild-work/internal/cline"
+	"wild-work/internal/codearts"
 	"wild-work/internal/comate"
 	"wild-work/internal/config"
 	"wild-work/internal/custom"
+	"wild-work/internal/doubao"
 	"wild-work/internal/ledger"
+	"wild-work/internal/lingxi"
 	"wild-work/internal/login"
 	logincodearts "wild-work/internal/login_codearts"
 	"wild-work/internal/login_comate"
+	logindoubao "wild-work/internal/login_doubao"
 	logingemini "wild-work/internal/login_gemini"
 	"wild-work/internal/login_glm"
+	loginlingxi "wild-work/internal/login_lingxi"
 	loginlobsterai "wild-work/internal/login_lobsterai"
 	loginloomy "wild-work/internal/login_loomy"
 	loginminimax "wild-work/internal/login_minimax"
@@ -43,6 +48,7 @@ import (
 	"wild-work/internal/login_wbai"
 	loginzcode "wild-work/internal/login_zcode"
 	"wild-work/internal/loopguard"
+	"wild-work/internal/modelscope"
 	"wild-work/internal/oczen"
 	"wild-work/internal/officeace"
 	"wild-work/internal/platform"
@@ -61,7 +67,7 @@ import (
 )
 
 // Version 版本号。
-const Version = "2.10.0"
+const Version = "2.13.1"
 
 const (
 	loginTimeout   = 5 * time.Minute
@@ -134,6 +140,11 @@ type App struct {
 	loginErr  string
 	pricingFP string
 
+	// msValidate 面板粘贴魔搭 Access Token 时的上游校验函数（**测试注入点**）。
+	// nil = modelscope.ValidateToken（真实上游）；生产**不得**设置。整机级离线测试
+	// 用它把「粘贴即接入」成功链路接到 httptest 假上游，产品行为零变化。
+	msValidate func(kind provider.Kind, token string) (string, error)
+
 	// 智谱清言自动登录会话（独立于通用 OAuth 登录流程：
 	// 它不轮询 state 文件，而是经 CDP 从浏览器 Cookie 捕获凭据）。
 	muGLMLogin sync.Mutex
@@ -142,6 +153,9 @@ type App struct {
 	// WPS Comate 扫码登录会话（服务端 HTTP，不需要桌面/浏览器；见 internal/login_comate）。
 	muComateLogin sync.Mutex
 	comateLogin   *logincomate.QRSession
+
+	muDoubaoLogin sync.Mutex
+	doubaoLogin   *logindoubao.QRSession
 	// comateBrowser 接管本机浏览器登录的会话（与扫码会话互斥使用，但各自独立存放：
 	// 用户可能先用扫码、再改用浏览器，两条会话不应互相清状态）。
 	comateBrowser *logincomate.BrowserSession
@@ -176,6 +190,13 @@ type App struct {
 
 	refreshMu  sync.Mutex // 防并发刷新积分
 	refreshing bool
+	// refreshDone RefreshAll 的收尾信号（关闭时 Close 要等它落地）。
+	// 值可以是 nil（没有在跑的刷新），Close 对它做一次普通的 nil 判断即可。
+	refreshDone chan struct{}
+	// closed 已进入关闭流程。置位后刷新一律拒绝:
+	// 后台 goroutine 可能还没调度到 Close 就已经结束，它一旦真的跑起来
+	// 会重新 MkdirAll 出 data/ledger 目录，把已清理的 TempDir 又弄成非空。
+	closed bool
 
 	// ledger 用量/积分双流水（data/ledger/）；锦上添花统计，nil = 未启用
 	ledger     *ledger.Ledger
@@ -241,6 +262,8 @@ func New(opts Options) (*App, error) {
 	log.SetOutput(&logWriter{app: a})
 	a.loadPricingCache()
 	a.healRaccoonProtocol()
+	// Loomy 凭据历史估算 expiresAt 归一化（无 refresh 端点时短期值只会触发必失败刷新）。
+	a.healLoomyExpiry()
 	return a, nil
 }
 
@@ -267,8 +290,46 @@ func (a *App) healRaccoonProtocol() {
 	_ = raccoon.ClearCallback(dir)
 }
 
+// closing 报告是否已进入关闭流程。closed 由 refreshMu 保护；判定与后续写入
+// 不在同一把锁里会留下「刚判完就被 Close 置位」的窗口，故只用于「整段工作都不该做」的场景
+// （写入本身必须在 refreshMu 之下重判，见 savePricingCache）。
+func (a *App) closing() bool {
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+	return a.closed
+}
+
+// waitRefresh 等在跑的 RefreshAll 收尾（没有在跑就立即返回）。
+//
+// 为什么必须等：刷新链路会往回写 pool 快照 / ledger / stats，并在写的过程中
+// **重新创建 data 目录**。Close 若不等它，进程退出（或测试里的 TempDir 清理）
+// 会与后台 goroutine 抢同一批文件句柄——Windows 上表现为
+// `RemoveAll cleanup: ... directory is not empty` / `The process cannot access the file`，
+// 面板侧则可能留下一个半截的 state.json。
+// timeout 是有界的：上游可能卡在超时里，退出路径不能无限挂。
+func (a *App) waitRefresh(timeout time.Duration) {
+	a.refreshMu.Lock()
+	done := a.refreshDone
+	a.refreshMu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		log.Printf("退出前等待积分刷新超时（%s）：后台刷新仍在写 data 文件", timeout)
+	}
+}
+
 // Close 关闭日志文件。
 func (a *App) Close() {
+	// 第一件事：置关闭标志并等正在跑的积分刷新收尾。
+	// 置标志是为了堵住「go RefreshAll() 还没被调度，Close 已经跑完」这个窗口——
+	// 那个 goroutine 一旦还真跑起来，会在已关闭的目录上重新建出 data/ledger。
+	a.refreshMu.Lock()
+	a.closed = true
+	a.refreshMu.Unlock()
+	a.waitRefresh(5 * time.Second)
 	// 停 ledger 自动落盘并冲刷句柄（丢最后几秒流水可接受，但不能一直丢）
 	if a.ledgerStop != nil {
 		select {
@@ -348,52 +409,65 @@ func (a *App) allStatuses() []pool.Status {
 	return out
 }
 
-// channelOrder 渠道固定展示顺序（面板账号卡片/费率表/设置代理列表统一用此序）。
-// 旧 Qoder 已下线不列；未出现在表中的渠道排最后（按字母序）。
-var channelOrder = map[provider.Kind]int{
-	provider.Oczen: 0, provider.WorkBuddy: 1, provider.WorkBuddyAI: 2,
-	provider.QoderCN: 3, provider.QoderCOM: 4, provider.TraeWork: 5, provider.QwenWork: 6,
-	provider.GLM:       7,
-	provider.OfficeAce: 8,
-	provider.Kilo:      9, // 免密免费池：排序上紧随 oczen 之后（同属无账号渠道）
-	provider.Minimax:   10,
-	provider.LobsterAI: 11,
-	provider.ZCode:     12,
-	provider.Gemini:    13,
-	provider.CodeArts:  14,
-	provider.Comate:    15,
+// channelDisplayRank 渠道展示名次（索引即排序键），从 provider.ChannelDisplayOrder 派生 ——
+// 与前端 CH_LABEL / CH_SUMMARY_ORDER、面板按钮序、费率 tab 序全部同源（R142）。
+var channelDisplayRank = func() map[provider.Kind]int {
+	m := make(map[provider.Kind]int, len(provider.ChannelDisplayOrder))
+	for i, k := range provider.ChannelDisplayOrder {
+		m[k] = i
+	}
+	return m
+}()
+
+// channelSortKey 面板渠道展示排序键（R142）：
+//   - tier 0 = 内建渠道，按**显示名的 UTF-8 字节序**（rank 即 ChannelDisplayOrder 下标）；
+//   - tier 1 = 自定义渠道 / 未登记渠道，**硬编码钉在最末**，组内按渠道标识字节序，
+//     保证同一批自定义渠道每次渲染顺序一致（不依赖入参顺序）。
+//
+// 旧 Qoder 已从界面下线（代码与路由保留）：它仍是内建渠道、有显示名，故落在「Q」位置，
+// 存量账号不再被特殊钉到最末——统一规则不为单个已下线渠道开例外。
+type channelSortKey struct {
+	tier int
+	rank int
+	name string
+}
+
+func channelSortKeyOf(k provider.Kind) channelSortKey {
+	if r, ok := channelDisplayRank[k]; ok {
+		return channelSortKey{tier: 0, rank: r}
+	}
+	return channelSortKey{tier: 1, name: k.String()}
+}
+
+func (a channelSortKey) less(b channelSortKey) bool {
+	if a.tier != b.tier {
+		return a.tier < b.tier
+	}
+	if a.tier == 0 {
+		return a.rank < b.rank
+	}
+	return a.name < b.name
 }
 
 // feeChannelOrder 「模型列表和费率」面板的渠道分组顺序。
-// 与 channelOrder 分开维护：本表把 Oczen 放首位（其免费模型最常被查），
-// kilo 紧随其后（同为免密免费池），且含 TraeCode（与 TraeWork 共账号但模型集不同，需独立成组）。
-var feeChannelOrder = []provider.Kind{
-	provider.Oczen, provider.Kilo, provider.WorkBuddy, provider.WorkBuddyAI, provider.QoderCN,
-	provider.QoderCOM, provider.TraeWork, provider.TraeCode, provider.QwenWork, provider.GLM,
-	provider.Cline, // 漏在此表 = 面板永远不出该渠道 tab（buildFeesChannels 只遍历本表）
-	provider.Comate,
-	provider.MonkeyCode,
-	provider.Raccoon,
-	provider.Loomy,
-	provider.Minimax,
-	provider.LobsterAI,
-	provider.ZCode,
-	provider.Gemini,
-	provider.CodeArts,
-	provider.OfficeAce,
-}
-
-// channelRank 渠道排序键：未知渠道排最后。
-func channelRank(k provider.Kind) int {
-	if r, ok := channelOrder[k]; ok {
-		return r
+// 与面板账号卡片/汇总条同序（R142：按渠道显示名字节序），旧 Qoder 已下线故不列
+// （buildFeesChannels 也会跳过它）。原先「Oczen/Kilo 置首位」的特例被统一规则取代。
+var feeChannelOrder = func() []provider.Kind {
+	out := make([]provider.Kind, 0, len(provider.ChannelDisplayOrder))
+	for _, k := range provider.ChannelDisplayOrder {
+		if k == provider.Qoder {
+			continue
+		}
+		out = append(out, k)
 	}
-	return 100
-}
+	return out
+}()
 
-// sortChannelsByOrder 按 channelOrder 固定顺序稳定排序渠道条目（泛型，复用于各展示处）。
+// sortChannelsByOrder 按展示序稳定排序渠道条目（泛型，复用于各展示处）。
 func sortChannelsByOrder[T any](items []T, kindOf func(T) provider.Kind) {
-	sort.SliceStable(items, func(i, j int) bool { return channelRank(kindOf(items[i])) < channelRank(kindOf(items[j])) })
+	sort.SliceStable(items, func(i, j int) bool {
+		return channelSortKeyOf(kindOf(items[i])).less(channelSortKeyOf(kindOf(items[j])))
+	})
 }
 
 // creditsNAKind 判定该渠道的「积分」概念是否不适用（面板显示「不适用」而不是 0）。
@@ -402,15 +476,28 @@ func sortChannelsByOrder[T any](items []T, kindOf func(T) provider.Kind) {
 //   - oczen / kilo：免密免费池，根本没有账号/余额概念；
 //   - cline：上游**确无余额端点**（/credits /usage /billing /quota /me 等 12 个候选实测全 404），
 //     属于「查不到」。把这种情况显示成 0 会被误读成「额度已用光」，故同样走 NA。
-//   - comate：上游无余额端点，消耗只体现在逐请求 usage.credits 里（R130），
-//     余额永远查不到 ⇒ 同样走 NA（否则面板恒显「0 可用积分」，与「真的用光了」无法区分）。
 //   - 自定义渠道（R66）：无积分与额度接口，同样走 NA。
+//
+// ⚠️ modelscope / modelscopeai **不在此列**（2026-11-16 起）：票 01 的只读探针实测
+// 魔粒余额端点在**主站** `/openapi/v1/magicubes/balance`（同一枚 `ms-` token 直接可读），
+// 当初「上游没有余额/积分端点（只有 token 用量）」只试了对话基址，是**错的** ——
+// 现已接入真实魔粒（见 internal/modelscope/credits.go），面板显示可用余额。
+//
+// ⚠️ comate **不在此列**（R136 起）：R130 曾据「/credits /userinfo /me 全 404」
+// 判成 NA，但真实额度端点是 `/llmproxy/v1/user/token-usage`（每日额度
+// limit/remain/used + 周期明细），额度只有「每日」一种口径
+// `lingxi.kdocs.cn/api/public/v1/credits/balance`。两者都在 internal/comate/credits.go
+// 里解析，面板因此能显示真实剩余并支持「刷新积分」。
 //
 // 注意：**ZCode 不走这里**（尽管它的额度也不是积分）——它有真实的 token 桶要展示，
 // 走 creditsUnit="token" 的「Token 计数」面板，而不是「不适用」（见 creditsUnit）。
+//
+// ⚠️ ChatGPT 在此列（2026-11-17）：网页套餐的额度是窗口内的用量上限，**没有任何接口**
+// 能读出剩余数字（只在对话流的限流报文里体现）⇒ 只能说「不适用」。但「无积分」≠「虚拟账号」
+// （R130）：它能删 / 能停 / 能改名，飞行**不入** VIRTUAL_ACCOUNTS。
 func (a *App) creditsNAKind(group string) bool {
 	if group == provider.Oczen.String() || group == provider.Kilo.String() ||
-		group == provider.Cline.String() || group == provider.Comate.String() {
+		group == provider.Cline.String() || group == provider.ChatGPT.String() {
 		return true
 	}
 	return a.isCustomChannel(group)
@@ -429,6 +516,19 @@ func (a *App) creditsUnit(group string) string {
 		return "token"
 	}
 	return "" // 积分（credits）
+}
+
+// creditsTerm 该渠道额度的**显示术语**（空串 = 用默认的「积分」）。
+//
+// 为什么需要与 creditsUnit 并列的第二个字段：ModelScope 站内把积分叫「魔粒」
+// （magicubes），面板上写「可用积分」会让用户对不上官网；但它**仍是积分**（并入
+// 积分合计与积分折线图），所以**不得**改 creditsUnit —— 改单位会被前端当成 token
+// 口径踢出合计。单一来源在后端：前端只渲染 credits_term，不维护渠道名单。
+func (a *App) creditsTerm(group string) string {
+	if group == provider.ModelScope.String() || group == provider.ModelScopeAI.String() {
+		return "魔粒"
+	}
+	return ""
 }
 
 // isCustomChannel 报告该分组名是否是自定义渠道。先查运行时表（热更新后的权威态），
@@ -491,8 +591,9 @@ func (a *App) SetCustomChannelsSyncer(fn func(channels []custom.ChannelConfig)) 
 // Kilo 免费池同为免密渠道：无账号、无签到、无积分。
 // 自定义渠道无签到活动（R66）；内建名单固定，故抽成无状态的包级函数（可脱离 App 断言），
 // 方法体仅补上「是否自定义渠道」这一动态判定。
+// ChatGPT 网页逆向通道：网页套餐无签到/领取动作，也无额度查询端点。
 func noExplicitCheckin(k provider.Kind) bool {
-	return k == provider.WorkBuddyAI || k == provider.QwenWork || k == provider.Oczen || k == provider.Kilo || k == provider.ZCode || k == provider.Gemini || k == provider.Cline || k == provider.Comate
+	return k == provider.WorkBuddyAI || k == provider.QwenWork || k == provider.Oczen || k == provider.Kilo || k == provider.ZCode || k == provider.Gemini || k == provider.Cline || k == provider.Comate || k == provider.ChatGPT
 }
 
 func (a *App) noExplicitCheckinKind(k provider.Kind) bool {
@@ -525,6 +626,18 @@ func (a *App) keepaliveHours() []int {
 		return rt.Scheduler.KeepaliveHours()
 	}
 	return nil
+}
+
+// expiringDays 面板「积分汇总·临期」的展示窗口（自然日，1/2/7）。
+// 配置值是唯一真源；缺省/非法（老配置没读过 normalize）一律回退 1 天。
+func (a *App) expiringDays() int {
+	a.mu.Lock()
+	d := a.cfg.Schedule.ExpiringDays
+	a.mu.Unlock()
+	if !config.IsExpiringDays(d) {
+		return config.DefaultExpiringDays
+	}
+	return d
 }
 
 func (a *App) nextFire() time.Time {
@@ -822,6 +935,16 @@ func init() {
 		Poll:     wrapPoll(loginraccoon.Poll, loginraccoon.ErrPending, func(a *App, r loginraccoon.Result) error { a.completeRaccoonLogin(r); return nil }),
 		Shutdown: loginraccoon.Shutdown,
 	}
+	// Lingxi：WPS 灵犀网页版 CDP 捕获 wps_sid（与 Raccoon 同款范式）。粘贴路径
+	// （SubmitLingxiSID，F12 复制 Cookie）是等价入口，两条路径共用 persistLingxiAccount
+	// 入库，文件格式与同账号告警语义完全一致。
+	// pollTimeout 对齐包内 10m 等待上限：通用 5m 会先到、关掉还在等用户登录的浏览器。
+	loginFlows[provider.Lingxi] = &loginFlow{
+		Start:       loginlingxi.Start,
+		Poll:        wrapPoll(loginlingxi.Poll, loginlingxi.ErrPending, func(a *App, r loginlingxi.Result) error { return a.completeLingxiLogin(r) }),
+		Shutdown:    loginlingxi.Shutdown,
+		pollTimeout: loginlingxi.PollTimeout,
+	}
 
 	// —— 不通过本表发起的渠道（改造前 A 表的四种语义，现统一为说明文字）——
 	loginFlows[provider.MonkeyCode] = &loginFlow{
@@ -839,6 +962,20 @@ func init() {
 	}
 	loginFlows[provider.OfficeAce] = &loginFlow{
 		noFlowReason: "OfficeAce 登录是两步流程（华为云授权码 + 云端轮询捕获），请用面板的「浏览器登录」入口",
+	}
+	// ModelScope 两区：凭据是网页自助生成的 `ms-` Access Token，没有编程式登录，
+	// 也没有 cookie 换 token 的路（D4）——只引导用户去面板的粘贴层。
+	loginFlows[provider.ModelScope] = &loginFlow{
+		noFlowReason: "ModelScope 凭据需在面板粘贴 ms- Access Token（「＋ ModelScope」入口），本工具不代登录",
+	}
+	loginFlows[provider.ModelScopeAI] = &loginFlow{
+		noFlowReason: "ModelScopeAI 凭据需在面板粘贴 ms- Access Token（「＋ ModelScopeAI」入口）；两区 token 不通用，本工具不代登录",
+	}
+	// ChatGPT：凭据是浏览器里的网页 session（Cookie 族），本工具**不代登录**（网页登录有
+	// 人机验证与地区限制）；另：本渠道必须配代理才能接通上游。
+	loginFlows[provider.ChatGPT] = &loginFlow{
+		noFlowReason: "ChatGPT 无浏览器登录流程：凭据需从浏览器登录后粘贴（「＋ ChatGPT Web」入口，导入见后续），" +
+			"本工具不代登录；本渠道必须配置代理才能连通上游",
 	}
 
 	// 自检：每条记录必须恰好表达一种「发起方式」，防止将来加渠道时漏填。
@@ -934,7 +1071,7 @@ func (a *App) needsPollFor(kind string) bool {
 // 不接受也不知道怎么消费用户粘回来的 URL，故一律为 false。
 func manualCallbackKind(kind provider.Kind) bool {
 	switch kind {
-	case provider.CodeArts, provider.LobsterAI, provider.TraeWork, provider.QwenWork, provider.Gemini:
+	case provider.CodeArts, provider.LobsterAI, provider.TraeWork, provider.Gemini:
 		return true
 	}
 	return false
@@ -1380,6 +1517,14 @@ func (a *App) completeCodeArtsLogin(r logincodearts.Result) {
 		return
 	}
 	log.Printf("codearts 登录凭证已保存 uid=%s file=%s", r.UID, filepath.Base(fp))
+	// 重新登录 = 账号权限可能已变更 ⇒ 清空「不可用模型」摘除记录（R143）。
+	// 这是唯一的重置入口：81009.404/002002009 的摘除是持久化的、不自动过期。
+	if rt := a.runtime(provider.CodeArts); rt != nil {
+		if c, ok := rt.Upstream.(*codearts.Client); ok {
+			c.ClearUnusable()
+			log.Printf("codearts 已清空不可用模型摘除记录")
+		}
+	}
 	a.reloadAccounts()
 	a.finishLogin()
 	a.afterAccountAdded(provider.CodeArts)
@@ -1659,10 +1804,10 @@ func (a *App) SubmitClineKey(apiKey string) (string, string, error) {
 //
 // 验证只调 GET /models —— **零积分消耗**，避免「添加账号即烧积分」。
 // 上游 /models 不回传任何身份字段（实测），uid 用 sid 的 sha256 前 16 位兜底
-//（与 cline probeKey 的 hash 兜底同款：只需稳定且不含明文）。
+// （与 cline probeKey 的 hash 兜底同款：只需稳定且不含明文）。
 //
 // 同账号检测：wps_sid 与已入库账号逐字比对 —— 同一份 sid 重复添加不扩额度
-//（积分按 WPS 账号计），提示用户换账号而不是重复粘贴。
+// （积分按 WPS 账号计），提示用户换账号而不是重复粘贴。
 func (a *App) SubmitComateSID(sid string) (string, string, error) {
 	// 容错：用户常把整段 Cookie / DevTools 表格一行 / 带引号的值一起粘进来，
 	// 这里先规整成裸值（否则报「sid 无效」，用户完全无从自查）。
@@ -1670,13 +1815,16 @@ func (a *App) SubmitComateSID(sid string) (string, string, error) {
 	if s == "" {
 		return "", "", errors.New("wps_sid 不能为空")
 	}
-	uid, err := comate.ValidateSID(s)
+	uid, models, err := comate.ValidateSIDWithModels(s)
 	if err != nil {
 		return "", "", err
 	}
 
 	// 同账号检测：与已入库 comate 账号的 sid 逐字比对。
+	// 顺带取回「已存在的这个账号的昵称」——用户可能在面板上手工改过名（实测就有人改成
+	// 「business」），重贴 sid 时不能把人家改的名字冲掉。
 	warn := ""
+	prevNick := ""
 	if existing, lerr := auth.LoadComateDir(a.cfg.AuthDir); lerr == nil {
 		for _, e := range existing {
 			if e.AccessTokenValue() == s {
@@ -1685,13 +1833,29 @@ func (a *App) SubmitComateSID(sid string) (string, string, error) {
 				break
 			}
 		}
+		for _, e := range existing {
+			if e.UID == uid {
+				prevNick = e.Nickname
+				break
+			}
+		}
 	}
 
 	_ = os.MkdirAll(a.cfg.AuthDir, 0o755)
+	// 昵称用上游真实身份（R136）：/api/coserve/v1/users/current 会给昵称与企业名，
+	// 比「WPS 账号 2f4da9」可读得多——多账号时一眼能分清企业号与个人号。
+	// 取不到就回退 uid 尾号（不让装饰性请求挡住保存凭据）。
+	nick := comateNicknameFor(uid, prevNick, func() (string, error) {
+		nickName, company, perr := comate.FetchProfile(s)
+		if perr != nil {
+			return "", perr
+		}
+		return comate.DisplayName(nickName, company), nil
+	})
 	ca := &auth.Auth{
 		Kind:        "comate",
 		UID:         uid,
-		Nickname:    comateNickname(uid),
+		Nickname:    nick,
 		AccessToken: s,
 		// Cookie 无过期概念：ExpiresAt 必须远期，0 会让 NeedsRefresh 恒真（不变量 21 同款陷阱）
 		ExpiresAt: comate.FarFutureExpiry(),
@@ -1701,18 +1865,295 @@ func (a *App) SubmitComateSID(sid string) (string, string, error) {
 		return "", "", fmt.Errorf("保存 Comate 凭据失败：%w", err)
 	}
 	// 日志零 token（不变量 2）：只打 uid，绝不打完整 sid
-	log.Printf("comate 账号已添加（粘贴 wps_sid）uid=%s 同账号告警=%v", uid, warn != "")
+	log.Printf("comate 账号已添加（粘贴 wps_sid）uid=%s 模型数=%d 同账号告警=%v", uid, models, warn != "")
 	a.reloadAccounts()
 	a.afterAccountAdded(provider.Comate)
+	if models == 0 {
+		// R135：目录为空 = 这个 WPS 账号在 Comate 侧一个模型都没有（典型：个人号「注册了但没开通」）。
+		// 把它留在池里的代价是整条渠道瘫痪：实测每次对话都被它接走、返回 mock 帧「未配置可用模型」，
+		// 而该帧被归为模型级错误（ErrNotFound），账号永远不会冷却 ⇒ 6/6 全失败。
+		// 故落盘后立刻停用：账号仍可见、可手动启用，但没有模型就不参与路由。
+		// 走 Pool.Disable 而非 DisableAccount，是为了让停用原因写在账号卡片上（面板启用时自动清空）。
+		if rt, _ := a.findRuntimeAuth(uid); rt != nil && rt.Pool != nil {
+			rt.Pool.Disable(uid, "该账号没有可用模型（未开通 Comate），已自动停用")
+			log.Printf("comate 账号暂无可用模型，已自动停用 uid=%s", uid)
+		} else {
+			log.Printf("comate 账号暂无可用模型，但未找到运行时（无法自动停用）uid=%s", uid)
+		}
+		noModels := "该账号在 Comate 侧没有任何可用模型（多半还没开通 Comate，个人号常见），" +
+			"已自动停用以免拖累整个渠道；开通后在这个账号上点『启用』即可。"
+		if warn == "" {
+			warn = noModels
+		} else {
+			warn += " " + noModels
+		}
+	}
 	return uid, warn, nil
 }
 
+// comateNicknamePrefix 占位昵称前缀：R136 之前的账号昵称只有这个 + uid 尾号。
+const comateNicknamePrefix = "WPS 账号"
+
 // comateNickname 账号展示名（uid 末尾 6 位足够区分同一台机器上的多个 WPS 账号）。
+// R136 起这是**兜底**：正常路径用 comate.FetchProfile 拿真实昵称与企业名。
 func comateNickname(uid string) string {
 	if len(uid) <= 6 {
-		return "WPS 账号"
+		return comateNicknamePrefix
 	}
-	return "WPS 账号 " + uid[len(uid)-6:]
+	return comateNicknamePrefix + " " + uid[len(uid)-6:]
+}
+
+// comateNicknameFor 决定保存凭据时写的昵称：
+//  1. 已存在且**不是占位昵称**的名字优先 —— 那是用户自己改的，不能因为重贴 sid /
+//     自动巡检就冲掉（实测有用户把企业号改成「business」）；
+//  2. 否则取上游真实身份（昵称（企业名））；
+//  3. 再不行回退 uid 尾号，绝不让装饰性请求挡住保存凭据。
+func comateNicknameFor(uid, prev string, fetch func() (string, error)) string {
+	if p := strings.TrimSpace(prev); p != "" && !strings.HasPrefix(p, comateNicknamePrefix) {
+		return p
+	}
+	if fetch != nil {
+		if disp, err := fetch(); err == nil {
+			if d := strings.TrimSpace(disp); d != "" {
+				return d
+			}
+		}
+	}
+	return comateNickname(uid)
+}
+
+// SweepComateEmptyAccounts 启动后扫一遍 comate 账号的模型目录，
+// 把「一个模型都没有」的账号停用（R135）；顺带把 R136 之前入库的
+// 占位昵称（「WPS 账号 xxxxxx」）换成上游真实身份。
+//
+// 为什么需要巡检：SubmitComateSID 只挡得住**新增**的空目录账号，而线上已有一批
+// 在 R135 之前加进来的（正是「登进去看不到模型」那批用户）。这类账号留在池里会
+// 让整条渠道瘫痪 —— 它按 uid 顺序被选走、返回 mock 帧「未配置可用模型」，而该帧
+// 是 HTTP 200 + 正常 SSE 头，handler 无法在同一请求内换号，于是所有人看到失败。
+//
+// 判据必须严格：只有 /models 明确 `code==0` 且 `items` 为空才算空目录。
+// 网络错误、非 200、业务码非 0 一律跳过 —— 上游抖动不该把好账号停掉。
+func (a *App) SweepComateEmptyAccounts() {
+	auths, err := auth.LoadComateDir(a.cfg.AuthDir)
+	if err != nil {
+		log.Printf("comate 目录巡检跳过：读取账号失败 %v", err)
+		return
+	}
+	renamed := false
+	for _, au := range auths {
+		rt, _ := a.findRuntimeAuth(au.UID)
+		if rt == nil || rt.Pool == nil {
+			log.Printf("comate 目录巡检：未找到运行时，跳过 uid=%s", au.UID)
+			continue
+		}
+		// 昵称补全（R136）：占位昵称换成「昵称（企业名）」。失败静默保持原样 ——
+		// 这只是展示层装饰，不该在启动日志里制造噪声。
+		if strings.HasPrefix(au.Nickname, comateNicknamePrefix) {
+			if nick, company, perr := comate.FetchProfile(au.AccessTokenValue()); perr == nil {
+				if disp := comate.DisplayName(nick, company); disp != "" {
+					au.Nickname = disp
+					if serr := au.SaveAtomic(); serr == nil {
+						renamed = true
+						log.Printf("comate 昵称已补全 uid=%s", au.UID)
+					}
+				}
+			}
+		}
+		// 已停用的账号不重复探测（用户手工停用的，尊重现状）。
+		if st, ok := rt.Pool.Status(au.UID); ok && st.Disabled {
+			continue
+		}
+		_, models, verr := comate.ValidateSIDWithModels(au.AccessTokenValue())
+		if verr != nil {
+			log.Printf("comate 目录巡检跳过 uid=%s：%v", au.UID, verr)
+			continue
+		}
+		if models > 0 {
+			continue
+		}
+		rt.Pool.Disable(au.UID, "该账号没有可用模型（未开通 Comate），已自动停用")
+		log.Printf("comate 目录巡检：账号无可用模型，已自动停用（R135）uid=%s", au.UID)
+	}
+	if renamed {
+		// 昵称已落盘，重载一次让面板生效（否则要等下一次账号变更才刷新）。
+		a.reloadAccounts()
+	}
+}
+
+// completeLingxiLogin CDP 自动登录（login_lingxi）成功后的收尾：入库。
+//
+// 与其它 CDP 渠道的 complete*Login 同构（wrapPoll 的 done 闭包上抛错误由 pollLogin 展示）；
+// 落盘走 persistLingxiAccount，与粘贴路径 SubmitLingxiSID 完全一致。
+func (a *App) completeLingxiLogin(r loginlingxi.Result) error {
+	warn, err := a.persistLingxiAccount(r.SID, r.UID)
+	if err != nil {
+		// persist 内部（SaveAtomic 失败）已带「保存 Lingxi 凭据失败」前缀，这里不再重复包装。
+		return err
+	}
+	// 日志零 token（不变量 2）：只打 uid，绝不打完整 sid
+	log.Printf("lingxi 账号已添加（自动登录）uid=%s 同账号告警=%v", r.UID, warn != "")
+	return nil
+}
+
+// SubmitLingxiSID 提交用户粘贴的 wps_sid Cookie（灵犀渠道）：验证 → 落盘 → 重载账号池。
+//
+// 与 comate 的差异：验证走 GET plans 端点（零智点消耗），且能在验证阶段就发现
+// 「灵犀侧未开通」（result=UserUnauthorized）——同一个 wps_sid 在 comate 与灵犀
+// 是两道独立门禁，提前拦在这里可避免入库一个必然空目录的账号。
+//
+// 同账号检测：wps_sid 与已入库 lingxi 账号逐字比对（智点按 WPS 账号计）。
+func (a *App) SubmitLingxiSID(sid string) (string, string, error) {
+	s := strings.TrimSpace(sid)
+	if s == "" {
+		return "", "", errors.New("wps_sid 不能为空")
+	}
+	uid, err := lingxi.ValidateSID(s)
+	if err != nil {
+		return "", "", err
+	}
+	warn, err := a.persistLingxiAccount(s, uid)
+	if err != nil {
+		return "", "", err
+	}
+	// 日志零 token（不变量 2）：只打 uid，绝不打完整 sid
+	log.Printf("lingxi 账号已添加（粘贴 wps_sid）uid=%s 同账号告警=%v", uid, warn != "")
+	return uid, warn, nil
+}
+
+// persistLingxiAccount lingxi 账号入库的唯一路径：同账号检测 → 落盘 → 重载账号池。
+// 与 persistComateAccount 同构；返回同账号告警文案（空串=无告警）与入库错误。
+func (a *App) persistLingxiAccount(sid string, uid string) (string, error) {
+	// 同账号检测：与已入库 lingxi 账号的 sid 逐字比对。
+	warn := ""
+	if existing, lerr := auth.LoadLingxiDir(a.cfg.AuthDir); lerr == nil {
+		for _, e := range existing {
+			if e.AccessTokenValue() == sid {
+				warn = fmt.Sprintf("这个 wps_sid 与已添加的账号 %s 相同（智点按 WPS 账号计），"+
+					"重复添加不会增加可用智点。请换一个 WPS 账号的 wps_sid。", e.UID)
+				break
+			}
+		}
+	}
+
+	_ = os.MkdirAll(a.cfg.AuthDir, 0o755)
+	la := &auth.Auth{
+		Kind:        "lingxi",
+		UID:         uid,
+		Nickname:    "WPS 账号 " + uid[len(uid)-6:],
+		AccessToken: sid,
+		// Cookie 无过期概念：ExpiresAt 必须远期，0 会让 NeedsRefresh 恒真（不变量 21 同款陷阱）
+		ExpiresAt: lingxi.FarFutureExpiry(),
+		FilePath:  filepath.Join(a.cfg.AuthDir, "lingxi-"+uid+".json"),
+	}
+	if err := la.SaveAtomic(); err != nil {
+		return "", fmt.Errorf("保存 Lingxi 凭据失败：%w", err)
+	}
+	a.reloadAccounts()
+	a.afterAccountAdded(provider.Lingxi)
+	return warn, nil
+}
+
+// modelscopeKindOK 粘贴登录的 kind 白名单（App 方法与 HTTP 路由共用的唯一判据）。
+//
+// 两个 kind 是**两个独立服务区域**（token 不通用），故 kind 与端点必须一一对应：
+// 只接受 modelscope / modelscopeai，其余一律拒，绝不利旧把别的 kind 塞进同一个白名单。
+func modelscopeKindOK(kind provider.Kind) bool {
+	return kind == provider.ModelScope || kind == provider.ModelScopeAI
+}
+
+// modelscopeAuths 按 kind 读已入库账号（两区各一个目录前缀，互不吞噬）。
+func modelscopeAuths(kind provider.Kind, dir string) ([]*auth.Auth, error) {
+	if kind == provider.ModelScopeAI {
+		return auth.LoadModelscopeAIDir(dir)
+	}
+	return auth.LoadModelscopeDir(dir)
+}
+
+// SubmitModelScopeToken 提交面板粘贴的魔搭 `ms-` Access Token（票 04）。
+//
+// 与 comate/lingxi 的粘贴路径同构：规整 → 校验（零费用，走 GET /v1/models）→ 落盘 → 重载池。
+// 与它们的差异：本渠道凭据是**一枚 token = 一个账号**的自助 Access Token，不存在
+// Cookie/refresh 概念，token 失效只能人工重贴（走 SessionDead 标记，不 Disable，R76）。
+func (a *App) SubmitModelScopeToken(kind provider.Kind, token string) (string, string, error) {
+	if !modelscopeKindOK(kind) {
+		return "", "", fmt.Errorf("不支持的渠道 %q：只接受 modelscope / modelscopeai", kind)
+	}
+	tok := modelscope.NormalizeToken(token)
+	if tok == "" {
+		return "", "", errors.New("Access Token 不能为空")
+	}
+	uid, err := a.modelScopeValidate()(kind, tok)
+	if err != nil {
+		return "", "", err
+	}
+	return a.persistModelScopeAccount(kind, tok, uid)
+}
+
+// modelScopeValidate 返回生效的粘贴校验函数：默认是包级 modelscope.ValidateToken
+// （真实上游），测试可经 a.msValidate 注入 httptest 假上游（见 e2e-findings §5.1）。
+func (a *App) modelScopeValidate() func(provider.Kind, string) (string, error) {
+	if a.msValidate != nil {
+		return a.msValidate
+	}
+	return modelscope.ValidateToken
+}
+
+// persistModelScopeAccount 魔搭账号入库的唯一路径：同 token 检测 → 落盘 → 重载账号池。
+//
+// 三条纪律：
+//   - 文件名前缀按 kind 二选一（modelscope-* / modelscopeai-*），与 auth 加载器的 glob 一一对应；
+//   - ExpiresAt 必须远期（token 无过期字段，0 会让 NeedsRefresh 恒真 → 反复刷新 + 冷却）；
+//   - 昵称默认「渠道名 + token 尾 4 位」，但**用户改过的名字不得被重贴冲掉**（同 uid 复用旧昵称）。
+func (a *App) persistModelScopeAccount(kind provider.Kind, token, uid string) (string, string, error) {
+	// 同 token 检测：两区 token 不通用，但同一区里重复粘贴同一枚 token 不扩额度（它就是同一个账号）。
+	warn := ""
+	prevNick := ""
+	if existing, lerr := modelscopeAuths(kind, a.cfg.AuthDir); lerr == nil {
+		for _, e := range existing {
+			if e.AccessTokenValue() == token {
+				warn = fmt.Sprintf("这枚 Access Token 与已添加的账号 %s 相同（一枚 token 就是一个账号），"+
+					"重复添加不会增加额度。请换另一枚 token。", e.UID)
+				break
+			}
+		}
+		for _, e := range existing {
+			if e.UID == uid {
+				prevNick = e.Nickname
+				break
+			}
+		}
+	}
+
+	_ = os.MkdirAll(a.cfg.AuthDir, 0o755)
+	aa := &auth.Auth{
+		Kind:        kind.String(),
+		UID:         uid,
+		Nickname:    modelscopeNickname(kind, token, prevNick),
+		AccessToken: token,
+		// token 无过期字段：ExpiresAt 必须远期（0 会让 NeedsRefresh 恒真，不变量 21 同款陷阱）
+		ExpiresAt: modelscope.FarFutureExpiry(),
+		FilePath:  filepath.Join(a.cfg.AuthDir, kind.String()+"-"+uid+".json"),
+	}
+	if err := aa.SaveAtomic(); err != nil {
+		return "", "", fmt.Errorf("保存 ModelScope 凭据失败：%w", err)
+	}
+	a.reloadAccounts()
+	a.afterAccountAdded(kind)
+	// 日志零 token（不变量 2）：只打 uid 与渠道，绝不打完整 token
+	log.Printf("%s 账号已添加（粘贴 Access Token）uid=%s 同账号告警=%v", kind, uid, warn != "")
+	return uid, warn, nil
+}
+
+// modelscopeNickname 决定保存凭据时写的昵称：用户改过的名字优先，否则默认名（token 尾 4 位）。
+//
+// 判据是「旧昵称 ≠ 默认名」而不是「有旧昵称」：同一枚 token 重贴时旧值恰好等于默认名，
+// 那不算用户改名（否则多区/多 token 场景会把默认名当成用户定制而永不更新）。
+func modelscopeNickname(kind provider.Kind, token, prev string) string {
+	def := modelscope.DefaultNickname(kind, token)
+	if p := strings.TrimSpace(prev); p != "" && p != def {
+		return p
+	}
+	return def
 }
 
 // StartComateQRLogin 发起 WPS Comate「扫码登录」：服务端向 qr.wps.cn 申请二维码，
@@ -1770,6 +2211,167 @@ func (a *App) CancelComateQRLogin() error {
 	}
 	sess.Cancel()
 	return nil
+}
+
+// ---------- 豆包：扫码登录 ----------
+
+// StartDoubaoQRLogin 发起豆包「扫码登录」：服务端向 passport 申请二维码，
+// 面板用 <img> 显示，用户用豆包 App 扫码确认后服务端自己收 Cookie 并落盘。
+//
+// 为什么不像 raccoon 那样用 CDP 拉浏览器：CDP 只能拉起「运行 wild-work 的那台机器」
+// 的浏览器，WSL / NAS / systemd 没有桌面时窗口永远弹不出来（用户实测踩过）。
+// 豆包的扫码链路是纯 HTTP，与部署环境无关（与 Comate 二维码登录同范式，R132）。
+func (a *App) StartDoubaoQRLogin() error {
+	a.muDoubaoLogin.Lock()
+	defer a.muDoubaoLogin.Unlock()
+	if a.doubaoLogin != nil {
+		switch a.doubaoLogin.State() {
+		case logindoubao.StatePending, logindoubao.StateScanned:
+			return errors.New("已有豆包扫码登录进行中，请在手机上完成确认，或先取消")
+		}
+	}
+	sess, err := logindoubao.Start(func(r logindoubao.Result) error {
+		_, _, werr := a.SubmitDoubaoCookie(r.Cookie)
+		return werr
+	})
+	if err != nil {
+		return err
+	}
+	a.doubaoLogin = sess
+	return nil
+}
+
+// GetDoubaoQRLoginStatus 查询扫码登录状态。
+func (a *App) GetDoubaoQRLoginStatus() map[string]any {
+	a.muDoubaoLogin.Lock()
+	sess := a.doubaoLogin
+	a.muDoubaoLogin.Unlock()
+	if sess == nil {
+		return map[string]any{"state": "idle"}
+	}
+	return sess.Snapshot()
+}
+
+// CancelDoubaoQRLogin 取消扫码登录。
+func (a *App) CancelDoubaoQRLogin() error {
+	a.muDoubaoLogin.Lock()
+	sess := a.doubaoLogin
+	a.muDoubaoLogin.Unlock()
+	if sess == nil {
+		return errors.New("没有进行中的豆包登录")
+	}
+	sess.Cancel()
+	return nil
+}
+
+// SubmitDoubaoCookie 校验并保存一份豆包登录 Cookie（扫码与手工粘贴共用）。
+//
+// 返回 (uid, warn, error)。校验判据是**额度接口能通**（doubao.VerifyCookie），
+// 不是「Cookie 里有没有 sessionid」——后者可能拿到预登录凭据（R128 同款纪律）。
+func (a *App) SubmitDoubaoCookie(raw string) (string, string, error) {
+	cookie := doubao.NormalizeCookie(raw)
+	if cookie == "" {
+		return "", "", errors.New("Cookie 不能为空")
+	}
+	if doubao.SessionIDOf(cookie) == "" {
+		return "", "", errors.New("Cookie 里没有 sessionid（请从豆包网页登录态里复制完整 Cookie）")
+	}
+	uid := doubao.UIDOfCookie(cookie)
+
+	// 同账号检测：与已入库豆包账号的 uid 比对（uid 由 sessionid 派生，
+	// 同一账号重复扫码会落到同一个 uid，提示而不重复入账）。
+	warn := ""
+	if existing, lerr := auth.LoadDoubaoDir(a.cfg.AuthDir); lerr == nil {
+		for _, e := range existing {
+			if e.UID == uid {
+				warn = fmt.Sprintf("这个豆包账号（%s）已经添加过了，本次会用新 Cookie 更新它。", shortUID(uid))
+				break
+			}
+		}
+	}
+
+	// 昵称优先保留用户改过的（同 comate 的 comateNicknameFor 思路）；
+	// 上游没有可用的身份端点，故取不到就退回 uid 尾号，不编造。
+	prevNick := ""
+	if existing, lerr := auth.LoadDoubaoDir(a.cfg.AuthDir); lerr == nil {
+		for _, e := range existing {
+			if e.UID == uid {
+				prevNick = e.Nickname
+				break
+			}
+		}
+	}
+	nick := prevNick
+	if strings.HasPrefix(nick, doubaoNickPrefix) || nick == "" {
+		nick = doubaoNickname(uid)
+	}
+
+	if verr := doubao.VerifyCookie(cookie); verr != nil {
+		return "", "", fmt.Errorf("豆包登录态校验未通过：%v", verr)
+	}
+
+	_ = os.MkdirAll(a.cfg.AuthDir, 0o755)
+	// 设备指纹：每次登录生成**新**的一套（参考实现同思路——不复用旧身份的风控分），
+	// 并随凭据持久化，保证同一账号每次请求是同一套设备。三个字段的形状上游会校验，
+	// 不对直接回 710020202（2026-11-15 实测）。
+	devID, webID, fp := doubao.GenerateDeviceParams()
+	da := &auth.Auth{
+		Kind:        "doubao",
+		UID:         uid,
+		Nickname:    nick,
+		AccessToken: cookie,
+		// Cookie 无过期概念：远期值，0 会让 NeedsRefresh 恒真（不变量 21 同款陷阱）
+		ExpiresAt: farFutureExpiry(),
+		FilePath:  filepath.Join(a.cfg.AuthDir, "doubao-"+uid+".json"),
+		Extra: map[string]string{
+			doubao.ExtraCookie:   cookie,
+			doubao.ExtraDeviceID: devID,
+			doubao.ExtraWebID:    webID,
+			doubao.ExtraFP:       fp,
+		},
+	}
+	if err := da.SaveAtomic(); err != nil {
+		return "", "", fmt.Errorf("保存豆包凭据失败：%w", err)
+	}
+	// 日志零 token（不变量 2）：只打 uid，绝不打 Cookie
+	log.Printf("doubao 账号已添加（扫码/粘贴）uid=%s", uid)
+	a.reloadAccounts()
+	a.afterAccountAdded(provider.Doubao)
+	// 首次签到：让当日积分马上落账（与 raccoon/comate 登录后补签同思路）。
+	a.safeGo(func() { a.firstCheckinDoubao(uid) })
+	return uid, warn, nil
+}
+
+// farFutureExpiry 远期过期时间（Cookie 无过期概念；0 会让 NeedsRefresh 恒真）。
+func farFutureExpiry() int64 { return time.Now().AddDate(80, 0, 0).Unix() }
+
+// doubaoNickPrefix 占位昵称前缀.
+const doubaoNickPrefix = "豆包账号"
+
+// doubaoNickname 兜底昵称（uid 尾号 6 位）。
+func doubaoNickname(uid string) string {
+	if len(uid) <= 6 {
+		return doubaoNickPrefix
+	}
+	return doubaoNickPrefix + " " + uid[len(uid)-6:]
+}
+
+// firstCheckinDoubao 登录后补一次签到（异步，失败只记日志不阻塞）。
+func (a *App) firstCheckinDoubao(uid string) {
+	rt := a.runtime(provider.Doubao)
+	if rt == nil || rt.Pool == nil {
+		return
+	}
+	acct := rt.Pool.AuthByUID(uid)
+	if acct == nil {
+		return
+	}
+	rep, err := rt.Upstream.(provider.CheckinReporter).DailyCheckinReport(acct)
+	if err != nil {
+		log.Printf("doubao 首次签到失败 uid=%s err=%v", uid, err)
+		return
+	}
+	log.Printf("doubao 首次签到完成 uid=%s status=%s msg=%s", uid, rep.Status, rep.Msg)
 }
 
 // ComateBrowserInfo 报告「用本机浏览器登录」这条路是否可用。
@@ -1920,11 +2522,14 @@ func (a *App) CancelGLMAutoLogin() error {
 // 「新增账号」直接顶成旧终态（表现为「点了没反应」）。
 func (a *App) StartOfficeAceLogin() (string, error) {
 	a.muOALogin.Lock()
+	// 必须 defer 释放：本函数有三条返回路径（已有流程 / 启动失败 / 成功），
+	// 早期版本在**成功路径**漏了 Unlock，导致 muOALogin 被永久持有
+	// ——此后 GetOfficeAceLoginStatus / CancelOfficeAceLogin / 再次 Start 全部阻塞，
+	// 前端轮询超时后把「账号已添加成功」误报成「登录失败」，只能重启进程恢复。
+	defer a.muOALogin.Unlock()
 	if a.oaLogin != nil {
 		if st, _ := a.oaLogin.Status(); oaLoginActive(st) {
-			url := a.oaLogin.URL()
-			a.muOALogin.Unlock()
-			return url, errors.New("已有 OfficeAce 登录流程进行中，请先完成或取消")
+			return a.oaLogin.URL(), errors.New("已有 OfficeAce 登录流程进行中，请先完成或取消")
 		}
 		// 上一轮已到终态：清空，让本次新建的会话立刻成为唯一可见状态。
 		// 刻意在上锁期间清空 —— 否则并发的 GetOfficeAceLoginStatus 会读到旧会话。
@@ -1936,7 +2541,6 @@ func (a *App) StartOfficeAceLogin() (string, error) {
 		log.Printf("officeace 自助登录完成，账号池已重载 uid=%s", r.UID)
 	})
 	if err != nil {
-		a.muOALogin.Unlock()
 		return "", err
 	}
 	a.oaLogin = sess
@@ -2205,6 +2809,17 @@ func (a *App) reloadAccounts() {
 			rt.Pool.SyncToDir(auths)
 		}
 	}
+	// 豆包：扫码/粘贴落盘后必须在这里重新入池，否则账号在面板上不出现
+	// （2026-11-15 漏过：只在 main.go 启动路径加了加载，reloadAccounts 漏掉，
+	// 表现为「日志说账号已添加，面板就是没有」）。
+	if rt := a.runtime(provider.Doubao); rt != nil && rt.Pool != nil {
+		auths, err := auth.LoadDoubaoDir(a.cfg.AuthDir)
+		if err != nil {
+			log.Printf("reload doubao accounts: %v", err)
+		} else {
+			rt.Pool.SyncToDir(auths)
+		}
+	}
 	if rt := a.runtime(provider.Loomy); rt != nil && rt.Pool != nil {
 		auths, err := auth.LoadLoomyDir(a.cfg.AuthDir)
 		if err != nil {
@@ -2231,6 +2846,15 @@ func (a *App) reloadAccounts() {
 			rt.Pool.SyncToDir(auths)
 		}
 	}
+	// Lingxi：一个 WPS 账号一份 wps_sid（灵犀侧开通），凭据由面板「粘贴 wps_sid」写入。
+	if rt := a.runtime(provider.Lingxi); rt != nil && rt.Pool != nil {
+		auths, err := auth.LoadLingxiDir(a.cfg.AuthDir)
+		if err != nil {
+			log.Printf("reload lingxi accounts: %v", err)
+		} else {
+			rt.Pool.SyncToDir(auths)
+		}
+	}
 	// OfficeAce：华为云果办，凭据由面板「浏览器登录」或「从客户端导入」写入 auths/。
 	// 两条添加路径（OAuth onDone / importOfficeAce）都依赖本分支把新账号同步进池，
 	// 缺了它账号要等 daemon 重启才出现（R34/R41 家族的「声明了却没接线」）。
@@ -2238,6 +2862,35 @@ func (a *App) reloadAccounts() {
 		auths, err := auth.LoadOfficeAceDir(a.cfg.AuthDir)
 		if err != nil {
 			log.Printf("reload officeace accounts: %v", err)
+		} else {
+			rt.Pool.SyncToDir(auths)
+		}
+	}
+	// ModelScope / ModelScopeAI：一枚 `ms-` token = 一个账号，凭据由面板「粘贴 Access Token」写入。
+	// 两条都要接：两区各自成池（R159），漏掉任一分支的后果就是「粘贴成功但账号不出现，
+	// 必须重启 daemon」——同一类「声明了却没接线」缺陷（2026-11-14 e2e-findings §5.1 开缝后发现）。
+	if rt := a.runtime(provider.ModelScope); rt != nil && rt.Pool != nil {
+		auths, err := auth.LoadModelscopeDir(a.cfg.AuthDir)
+		if err != nil {
+			log.Printf("reload modelscope accounts: %v", err)
+		} else {
+			rt.Pool.SyncToDir(auths)
+		}
+	}
+	if rt := a.runtime(provider.ModelScopeAI); rt != nil && rt.Pool != nil {
+		auths, err := auth.LoadModelscopeAIDir(a.cfg.AuthDir)
+		if err != nil {
+			log.Printf("reload modelscopeai accounts: %v", err)
+		} else {
+			rt.Pool.SyncToDir(auths)
+		}
+	}
+	// ChatGPT：凭据落在 auths/chatgpt-*.json（面板粘贴或从 ww3 客户端导入写入）。
+	// 缺本分支就是「导入说成功、面板就是没有账号」（doubao 同款事故）。
+	if rt := a.runtime(provider.ChatGPT); rt != nil && rt.Pool != nil {
+		auths, err := auth.LoadChatGPTDir(a.cfg.AuthDir)
+		if err != nil {
+			log.Printf("reload chatgpt accounts: %v", err)
 		} else {
 			rt.Pool.SyncToDir(auths)
 		}
@@ -2265,6 +2918,18 @@ func (a *App) CheckinAccount(uid string) (scheduler.CheckinResult, error) {
 	return res, nil
 }
 
+// SetAccountCheckinDisabled 暂停/恢复某账号的签到（账号级签到控制）。
+// 不复用 SetAccountDisabled：后者会连 API 路由一起停用，这里只停签到。
+func (a *App) SetAccountCheckinDisabled(uid string, disabled bool) error {
+	rt, _ := a.findRuntimeAuth(uid)
+	if rt == nil || rt.Pool == nil {
+		return fmt.Errorf("unknown account %s", uid)
+	}
+	rt.Pool.SetCheckinDisabled(uid, disabled)
+	log.Printf("account checkin disabled=%t uid=%s", disabled, uid)
+	return nil
+}
+
 // CheckinAll 全部账号立即签到。
 func (a *App) CheckinAll() []scheduler.CheckinResult {
 	results := make([]scheduler.CheckinResult, 0)
@@ -2288,13 +2953,15 @@ func (a *App) CheckinAll() []scheduler.CheckinResult {
 			results = append(results, res)
 		}
 	}
-	ok := 0
+	ok, paused := 0, 0
 	for _, r := range results {
-		if r.OK {
+		if r.Paused {
+			paused++
+		} else if r.OK {
 			ok++
 		}
 	}
-	log.Printf("批量签到完成：total=%d ok=%d failed=%d", len(results), ok, len(results)-ok)
+	log.Printf("批量签到完成：total=%d ok=%d paused=%d failed=%d", len(results), ok, paused, len(results)-ok-paused)
 	return results
 }
 
@@ -2323,20 +2990,28 @@ func (a *App) refreshIfSessionDead(rt *Runtime, au *auth.Auth, err error) bool {
 		return false
 	}
 	log.Printf("session dead, refreshing platform=%s uid=%s", rt.Kind, au.UID)
-	if rerr := rt.Upstream.RefreshToken(au); rerr != nil {
+	// 单飞：同一账号的并发 401 只放一次刷新出去（refresh_token 单会话，并发刷新必然一方冲突）。
+	// 此处刻意不做 NeedsRefresh 重检 —— session 已被上游作废，而本地 expiresAt 可能还没到期。
+	rerr := provider.RefreshOnce(au, func() error {
+		if err := rt.Upstream.RefreshToken(au); err != nil {
+			return err
+		}
+		// 刷新成功必须落盘：否则下次启动又拿旧 token，重回 401。
+		if serr := au.SaveAtomic(); serr != nil {
+			log.Printf("session dead refresh save failed platform=%s uid=%s err=%v", rt.Kind, au.UID, serr)
+		}
+		return nil
+	})
+	if rerr != nil {
 		log.Printf("session dead refresh failed platform=%s uid=%s err=%v", rt.Kind, au.UID, rerr)
 		return false
-	}
-	// 刷新成功必须落盘：否则下次启动又拿旧 token，重回 401。
-	if serr := au.SaveAtomic(); serr != nil {
-		log.Printf("session dead refresh save failed platform=%s uid=%s err=%v", rt.Kind, au.UID, serr)
 	}
 	return true
 }
 
 // creditSnapshot 实时拉取明细并算出「可消耗余额」「临期额度」「不可消耗余额」三口径，
 // 成功即回写 pool 快照 + ledger 差分。三者同源于 UserResourceDetail 的单次响应：remain 即
-// pool 路由口径的可消耗余额，临期额度为其中 provider.ExpiringDays 个自然日内到期的部分
+// pool 路由口径的可消耗余额，临期额度为其中 config.schedule.expiring_days 个自然日内到期的部分
 // （**仅展示**，R112 起不参与选号），不可消耗部分由条目的 Usable 标记汇总得到
 // （渠道不区分专用池时为 0；渠道不下发到期时间时临期为 0，如 Qoder）。
 // 同一响应里还算出「最早到期时刻」一并写入 pool——那是 Pick() 的唯一排序键。
@@ -2352,13 +3027,17 @@ func (a *App) creditSnapshot(rt *Runtime, au *auth.Auth) (remain int64, items []
 		remain, items, err = rt.Upstream.UserResourceDetail(au)
 	}
 	if err != nil {
+		// 保留上次快照的旧值，但标记为「待刷新」（D5）：只留旧数字会让用户把它当实时余额，
+		// 而「刷新积分」失败只有一条瞬时的 toast。**不得**写 0（会被读成「额度用光」）。
+		rt.Pool.MarkCreditStale(au.UID)
 		return 0, nil, 0, 0, err
 	}
 	_, unusable = provider.Summarize(items)
-	// 临期额度：自然日口径（provider.ExpiringDays 个自然日内到期，次日 00:00 失效算今日）。
+	// 临期额度：自然日口径（config.schedule.expiring_days 个自然日内到期，次日 00:00 失效算今日）。
 	// R112 起**仅展示**（面板三口径/汇总条），不参与选号——选号用下面的 earliest。
+	// 窗口可配 1/2/7（R112b），与运行统计三桶同源。
 	now := time.Now()
-	expiring = provider.ExpiringWithinDays(items, provider.ExpiringDays, now)
+	expiring = provider.ExpiringWithinDays(items, a.expiringDays(), now)
 	// 最早到期时刻：Pick() 的第一排序键（R112）。ok=false（如 Qoder 不下发到期时间）
 	// 时返回零值，pool 会把它排到「有到期信息」的账号之后按余额兜底。
 	earliest, _ := provider.EarliestExpire(items, now)
@@ -2412,14 +3091,23 @@ func (a *App) StartCreditAutoRefresh(ctx context.Context, kinds []provider.Kind,
 					if au == nil {
 						continue
 					}
-					// token 临近过期时先刷新（国际版 token 有效期长，通常不触发）
+					// token 临近过期时先刷新（国际版 token 有效期长，通常不触发）。
+					// 走单飞：本循环与请求路径/保活/费率是并发的，同账号并发刷新会互相作废 refresh_token。
 					if au.NeedsRefresh(10 * time.Minute) {
-						if err := rt.Upstream.RefreshToken(au); err != nil {
+						if err := provider.RefreshOnce(au, func() error {
+							if !au.NeedsRefresh(10 * time.Minute) {
+								return nil // 已被并发的另一次刷新刷过
+							}
+							if rerr := rt.Upstream.RefreshToken(au); rerr != nil {
+								return rerr
+							}
+							if serr := au.SaveAtomic(); serr != nil {
+								log.Printf("credit auto-refresh token save failed platform=%s uid=%s err=%v", k, st.UID, serr)
+							}
+							return nil
+						}); err != nil {
 							log.Printf("credit auto-refresh token refresh failed platform=%s uid=%s err=%v", k, st.UID, err)
 							continue
-						}
-						if err := au.SaveAtomic(); err != nil {
-							log.Printf("credit auto-refresh token save failed platform=%s uid=%s err=%v", k, st.UID, err)
 						}
 					}
 					usable, expiring, unusable, err := a.creditTotals(rt, au)
@@ -2529,16 +3217,20 @@ func (a *App) RefreshCredits(uid string) (int64, error) {
 // RefreshAll 刷新全部账号积分，返回汇总（供托盘消息框 / Web UI）。
 func (a *App) RefreshAll() RefreshSummary {
 	a.refreshMu.Lock()
-	if a.refreshing {
+	if a.refreshing || a.closed {
 		a.refreshMu.Unlock()
 		return RefreshSummary{Busy: true}
 	}
 	a.refreshing = true
+	done := make(chan struct{})
+	a.refreshDone = done
 	a.refreshMu.Unlock()
 	defer func() {
 		a.refreshMu.Lock()
 		a.refreshing = false
+		a.refreshDone = nil
 		a.refreshMu.Unlock()
+		close(done) // 先解除记录再广播：等的人醒来时状态已是「空闲」
 	}()
 	sum := RefreshSummary{Platforms: map[string]PlatformSummary{}}
 	for _, rt := range a.runtimesSnapshot() {
@@ -2710,7 +3402,42 @@ func (a *App) SetBodyLog(on bool) error {
 	return nil
 }
 
-// SetCheckinTimes 更新自动签到时间（HH:MM）并立即唤醒两个调度器。
+// SetExpiringDays 更新「积分汇总」临期口径（自然日，1/2/7）：保存配置 → 推给所有
+// 调度器 → **立即刷一轮积分**让面板当场生效。
+//
+// 为什么必须立即刷：expiring 只在上游响应到达时计算并写进 pool 快照（见 creditSnapshot），
+// 不主动刷的话用户把下拉框从 1 天改成 7 天后，界面要等到下一次 10 分钟的自动刷新
+// 才有变化，看起来像没生效。刷新是**复用已有账号的余额端点**（每账号一次调用，与常规
+// 10 分钟刷新同源、同量级），不是新增探测。
+//
+// 注意它**不参与选号**：选号判据只有 provider.EarliestExpire（R112），
+// 这里是纯展示口径（R112b）。
+func (a *App) SetExpiringDays(days int) error {
+	if !config.IsExpiringDays(days) {
+		return errors.New("临期口径仅支持 1/2/7 天")
+	}
+	a.mu.Lock()
+	if a.cfg.Schedule.ExpiringDays == days {
+		a.mu.Unlock()
+		return nil // 值未变：不写盘、不刷积分（避免用户点两次就白打一轮上游）
+	}
+	a.cfg.Schedule.ExpiringDays = days
+	err := config.Save(a.cfg, a.cfgPath)
+	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	// 推给所有调度器：签到路径也会写 expiring，不推的话它会继续用旧窗口算，
+	// 并在下一次签到把 pool 里的值改回旧口径。
+	for _, rt := range a.runtimesSnapshot() {
+		if rt != nil && rt.Scheduler != nil {
+			rt.Scheduler.SetExpiringDays(days)
+		}
+	}
+	go a.RefreshAll() // 异步：接口立即返回，面板的旧数字在下一次 poll 时被新值替换
+	log.Printf("临期口径已更新：%d 个自然日", days)
+	return nil
+}
 func (a *App) SetCheckinTimes(times []string) error {
 	minutes, err := config.ParseClockTimes(times)
 	if err != nil {
@@ -2732,8 +3459,15 @@ func (a *App) SetCheckinTimes(times []string) error {
 	if err != nil {
 		return err
 	}
+	// 只推给「签到时刻跟随全局配置」的调度器（issue #210）。
+	//
+	// 旧实现无条件广播给所有调度器，带来两个后果：
+	//   - 显式配成 []int{} 的渠道（qwenwork/cline/comate/oczen/kilo/zcode）只要用户改过一次
+	//     签到时间，就会获得签到时刻，从此每天空跑必然失败的签到并把面板染红；
+	//   - Qoder 双区的固定 10:00 窗口（上游活动开放时刻）会被全局时刻覆盖。
+	// 故改成白名单式推送：声明了 FollowGlobalCheckin 的渠道才更新。
 	for _, rt := range a.runtimesSnapshot() {
-		if rt != nil && rt.Scheduler != nil {
+		if rt != nil && rt.Scheduler != nil && rt.Scheduler.FollowsGlobalCheckin() {
 			rt.Scheduler.SetCheckinMinutes(clean)
 		}
 	}
@@ -3468,6 +4202,9 @@ type AccountView struct {
 	// 前端据此把它渲染成「Token 计数」面板（文案/单位/合计口径都随之切换），
 	// 且**不并入积分合计**——即「与积分分开统计和显示」（用户 2026-10-17 的要求）。
 	CreditsUnit string `json:"credits_unit,omitempty"`
+	// CreditsTerm 渠道级**显示术语**（空 = 「积分」）：ModelScope 站内叫「魔粒」。
+	// 只改文案，不改计量口径（仍是积分，并入合计）；与 credits_unit 并列的单一来源。
+	CreditsTerm string `json:"credits_term,omitempty"`
 	Cooling     bool   `json:"cooling"`
 	Until       string `json:"until"`
 	// UntilTS 解冻时刻的 unix 秒（0 = 无）。面板用它实时算「剩 X 时 X 分」——
@@ -3476,6 +4213,8 @@ type AccountView struct {
 	UntilTS  int64  `json:"until_ts,omitempty"`
 	Reason   string `json:"reason"`
 	Disabled bool   `json:"disabled"`
+	// CheckinDisabled 账号级签到暂停，面板显示「已暂停签到」并灰掉签到按钮。
+	CheckinDisabled bool `json:"checkin_disabled,omitempty"`
 	// ModelCooling 模型级冷却（model → 解冻时刻）；仅该账号该模型限流，账号整体仍可用
 	// （429/6004 上游按模型计）。面板据此区分「整号冷却」与「个别模型限流」。
 	ModelCooling   map[string]string `json:"model_cooling,omitempty"`
@@ -3500,9 +4239,12 @@ type State struct {
 	Accounts       []AccountView `json:"accounts"`
 	CheckinTimes   []string      `json:"checkin_times"`
 	KeepaliveHours []int         `json:"keepalive_hours"`
-	ListenHost     string        `json:"listen_host"`
-	ListenPort     int           `json:"listen_port"`
-	APIKey         string        `json:"api_key"`
+	// ExpiringDays 面板「积分汇总·临期」的计算口径（自然日，1/2/7）。
+	// 只影响展示，不参与选号（R112b）。老前端不读该字段也无害。
+	ExpiringDays int    `json:"expiring_days"`
+	ListenHost   string `json:"listen_host"`
+	ListenPort   int    `json:"listen_port"`
+	APIKey       string `json:"api_key"`
 
 	// AdminPassSet 是否已配置管理密码（不回显密码本身）；
 	// AuthEnabled = 面板鉴权已生效（密码非空）；
@@ -3572,6 +4314,7 @@ func (a *App) GetState() State {
 	}
 	st := State{
 		CheckinTimes:   a.checkinTimes(),
+		ExpiringDays:   a.expiringDays(),
 		KeepaliveHours: a.keepaliveHours(),
 		ListenHost:     listen.Host,
 		ListenPort:     listen.Port,
@@ -3635,11 +4378,13 @@ func (a *App) accountViews() []AccountView {
 			// 匿名与自定义渠道无积分：前端据此显示「不适用」
 			CreditsNA:                 a.creditsNAKind(group),
 			CreditsUnit:               a.creditsUnit(group),
+			CreditsTerm:               a.creditsTerm(group),
 			Cooling:                   s.Cooling,
 			Until:                     fmtTime(s.Until),
 			UntilTS:                   unixOrZero(s.Until),
 			Reason:                    s.Reason,
 			Disabled:                  s.Disabled,
+			CheckinDisabled:           s.CheckinDisabled,
 			ModelCooling:              fmtTimeMap(s.ModelCooling),
 			ErrCount:                  s.ErrCount,
 			LastCheckinOK:             s.LastCheckinOK,
@@ -3651,7 +4396,7 @@ func (a *App) accountViews() []AccountView {
 			RefreshTokenMissingReason: missingRTWhy,
 		})
 	}
-	// 面板固定渠道序展示：OpenCodeZen → WorkBuddyCN → WorkBuddyAI → QoderCN → QoderCOM → TraeWork → 千问办公
+	// 面板统一渠道序展示（R142）：按显示名字节序，自定义渠道钉最末。
 	sortChannelsByOrder(out, func(v AccountView) provider.Kind { return provider.Kind(v.Group) })
 	return out
 }
@@ -3919,12 +4664,6 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 				apiError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-		case provider.QwenWork:
-			// 内存 pending 通道（与自动回调同一条，见 internal/login_qwenwork SubmitCallbackURL）。
-			if err := loginqwenwork.SubmitCallbackURL(req.URL); err != nil {
-				apiError(w, http.StatusBadRequest, err.Error())
-				return
-			}
 		case provider.Gemini:
 			// 内存 session 通道（state 逐字比对，见 internal/login_gemini SubmitCallbackURL）。
 			if err := logingemini.SubmitCallbackURL(req.URL); err != nil {
@@ -3947,12 +4686,15 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 	// 导入型渠道（MonkeyCode）：从本机已登录的官方客户端读取凭据并写入 auths/。
 	// 导入型渠道（小浣熊）：从本机已登录的官方客户端读取凭据并写入 auths/。
 	// 导入型渠道（Loomy）：从本机已登录的官方客户端读取凭据并写入 auths/。
+	// 导入型渠道（ChatGPT Web）：扫面板填写的 ww3 客户端数据目录，逐文件校验后导入（票 08）。
 	mux.HandleFunc("POST /api/account/import_local", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Channel string `json:"channel"`
+			// Dir 仅多文件导入渠道（chatgpt）使用：用户指点的 ww3 客户端数据目录。
+			Dir string `json:"dir"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		res, err := a.ImportLocalCredentials(req.Channel)
+		res, err := a.ImportLocalCredentials(req.Channel, req.Dir)
 		if err != nil {
 			apiError(w, http.StatusBadRequest, err.Error())
 			return
@@ -4045,7 +4787,98 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "warning": warn})
 	})
+	mux.HandleFunc("POST /api/login/lingxi_sid", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SID string `json:"sid"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			apiError(w, http.StatusBadRequest, "请求体解析失败")
+			return
+		}
+		uid, warn, err := a.SubmitLingxiSID(req.SID)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "warning": warn})
+	})
+	// ChatGPT 网页逆向通道：凭据是**整组网页会话**（Cookie 头 + Authorization 头），
+	// 两段缺一不可 —— 只给一段会得到「校验也过、每次请求都 403」的账号（票 05）。
+	mux.HandleFunc("POST /api/login/chatgpt_auth", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Cookie        string `json:"cookie"`
+			Authorization string `json:"authorization"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			apiError(w, http.StatusBadRequest, "请求体解析失败")
+			return
+		}
+		uid, warn, err := a.SubmitChatGPTAuth(req.Cookie, req.Authorization)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "warning": warn})
+	})
+	// ModelScope 两区：粘贴 `ms-` Access Token（无 CDP、无 cookie 换取，D4）。
+	// 两个端点各自绑定一个 kind —— 区域写死在路由上，前端不可能把国际站 token 提交给国内站池。
+	modelscopeToken := func(w http.ResponseWriter, r *http.Request, kind provider.Kind) {
+		var req struct {
+			Token string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			apiError(w, http.StatusBadRequest, "请求体解析失败")
+			return
+		}
+		uid, warn, err := a.SubmitModelScopeToken(kind, req.Token)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "warning": warn})
+	}
+	mux.HandleFunc("POST /api/login/modelscope_token", func(w http.ResponseWriter, r *http.Request) {
+		modelscopeToken(w, r, provider.ModelScope)
+	})
+	mux.HandleFunc("POST /api/login/modelscopeai_token", func(w http.ResponseWriter, r *http.Request) {
+		modelscopeToken(w, r, provider.ModelScopeAI)
+	})
 	// Comate 扫码登录（服务端申请二维码，手机确认后自动拿 wps_sid）：三段式。
+	mux.HandleFunc("POST /api/login/doubao_qr", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.StartDoubaoQRLogin(); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, a.GetDoubaoQRLoginStatus())
+	})
+	mux.HandleFunc("GET /api/login/doubao_qr_status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, a.GetDoubaoQRLoginStatus())
+	})
+	mux.HandleFunc("POST /api/login/doubao_qr_cancel", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.CancelDoubaoQRLogin(); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	// 手工粘贴 Cookie 兜底：扫码不可用（如面板打不开图片）时，用户可从浏览器
+	// DevTools 复制完整 Cookie 粘进来。校验与扫码共用 SubmitDoubaoCookie。
+	mux.HandleFunc("POST /api/login/doubao_cookie", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Cookie string `json:"cookie"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		uid, warn, err := a.SubmitDoubaoCookie(req.Cookie)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		out := map[string]any{"ok": true, "uid": uid}
+		if warn != "" {
+			out["warning"] = warn
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
 	mux.HandleFunc("POST /api/login/comate_qr", func(w http.ResponseWriter, r *http.Request) {
 		if err := a.StartComateQRLogin(); err != nil {
 			apiError(w, http.StatusBadRequest, err.Error())
@@ -4166,6 +4999,17 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if err := a.SetCheckinTimes(req.Times); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/config/expiring_days", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Days int `json:"days"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := a.SetExpiringDays(req.Days); err != nil {
 			apiError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -4411,6 +5255,19 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+	// 账号级签到暂停：只停签到，不影响 API 路由与余额刷新。
+	mux.HandleFunc("POST /api/account/checkin_disabled", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UID      string `json:"uid"`
+			Disabled bool   `json:"disabled"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := a.SetAccountCheckinDisabled(req.UID, req.Disabled); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checkin_disabled": req.Disabled})
+	})
 	mux.HandleFunc("GET /api/fees", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, a.FeesInfo())
 	})
@@ -4570,6 +5427,9 @@ type feesModelRow struct {
 	SupportsImages    bool `json:"supports_images"`
 	SupportsReasoning bool `json:"supports_reasoning"`
 	SupportsTools     bool `json:"supports_tools"`
+	// SupportsImageGeneration 标记「能出图」（文生图/图生图）：与 supports_images（能看图）
+	// 正交，前端据此显示 🎨 图标，让面板与 /v1/models 的 supports_image_generation 同源。
+	SupportsImageGeneration bool `json:"supports_image_generation,omitempty"`
 	// 思考档位（issue #96，与 /v1/models 同源）：上游声明的可选档位与默认档，
 	// 空表 = 上游未声明（前端不展示，不编造）。
 	ReasoningEfforts       []string `json:"reasoning_efforts,omitempty"`
@@ -4577,8 +5437,8 @@ type feesModelRow struct {
 }
 
 // feeChannelOrderWithDynamic 返回费率表渠道顺序：静态 feeChannelOrder + 未登记的动态渠道
-// （自定义渠道，R66）追加到末尾（按名排序）。仅当 modelsByKind 里确有该渠道的模型时
-// 才追加，避免空渠道占位。
+// （自定义渠道，R66）追加到末尾（硬编码钉最末，组内按渠道标识排序）。仅当 modelsByKind
+// 里确有该渠道的模型时才追加，避免空渠道占位。
 func feeChannelOrderWithDynamic(modelsByKind map[provider.Kind][]provider.ModelInfo) []provider.Kind {
 	seen := make(map[provider.Kind]bool, len(feeChannelOrder))
 	for _, k := range feeChannelOrder {
@@ -4642,6 +5502,8 @@ func buildFeesChannels(modelsByKind map[provider.Kind][]provider.ModelInfo,
 				SupportsImages:    mi.SupportsImages,
 				SupportsReasoning: mi.SupportsReasoning,
 				SupportsTools:     mi.SupportsTools,
+				// 能出图与能看图正交（D12）：面板模型行据此显示 🎨
+				SupportsImageGeneration: mi.SupportsImageGeneration,
 				// 思考档位（issue #96）与 /v1/models 同源透传
 				ReasoningEfforts:       mi.ReasoningEfforts,
 				DefaultReasoningEffort: mi.DefaultReasoningEffort,
@@ -4703,7 +5565,7 @@ func (a *App) FeesInfo() map[string]any {
 		go a.safeGo(func() { a.RefreshPricing() })
 	}
 
-	// 展示顺序固定（见 feeChannelOrder；旧 Qoder 跳过），**末尾追加动态自定义渠道**（R66）。
+	// 展示顺序见 feeChannelOrder（R142：按渠道显示名字节序，旧 Qoder 跳过），**末尾追加动态自定义渠道**（R66）。
 	// 必须追加：feeChannelOrder 是静态表，自定义渠道不在其中，若不追加则
 	// 面板费率表永远不出现该渠道 tab（buildFeesChannels 只遍历传入的 order）——
 	// 这与 /v1/models、用量流水、运行统计的可见性不一致。按渠道名排序保证稳定顺序。
@@ -4776,6 +5638,12 @@ func (a *App) staticModelFallback() map[provider.Kind][]provider.ModelInfo {
 // RefreshPricing 从所有已接入渠道拉取最新定价并更新缓存。
 // 并发调用会被丢弃（已有一次在跑）——启动刷新与面板「刷新」可能重叠。
 func (a *App) RefreshPricing() {
+	// 关闭流程中不再发起刷新：所有触发点都是 `go` 出去的，Close 之后才被调度到的那一个
+	// 会做无谓的上游请求并落盘，与退出/测试目录清理抢文件（R112b 同源纪律：
+	// 异步刷新不得跑过 Close）。
+	if a.closing() {
+		return
+	}
 	a.pricingMu.Lock()
 	if a.pricingBusy {
 		a.pricingMu.Unlock()
@@ -4801,16 +5669,24 @@ func (a *App) RefreshPricing() {
 		if acct == nil {
 			continue
 		}
-		// 先确保 token 有效
+		// 先确保 token 有效。走单飞：与请求路径/credit 循环并发，同账号并发刷新会互相作废 refresh_token。
 		if acct.NeedsRefresh(10 * time.Minute) {
-			if err := rt.Upstream.RefreshToken(acct); err != nil {
+			if err := provider.RefreshOnce(acct, func() error {
+				if !acct.NeedsRefresh(10 * time.Minute) {
+					return nil // 已被并发的另一次刷新刷过
+				}
+				if rerr := rt.Upstream.RefreshToken(acct); rerr != nil {
+					return rerr
+				}
+				// 必须落盘：refresh token 会轮换，不写回则下次启动用的是旧 refresh token，
+				// 而旧 access token 已被上游作废 → 本地 expiresAt 仍显示有效 → 卡死在 401。
+				if serr := acct.SaveAtomic(); serr != nil {
+					log.Printf("pricing token save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, serr)
+				}
+				return nil
+			}); err != nil {
 				errs = append(errs, fmt.Sprintf("%s: token refresh failed", rt.Kind))
 				continue
-			}
-			// 必须落盘：refresh token 会轮换，不写回则下次启动用的是旧 refresh token，
-			// 而旧 access token 已被上游作废 → 本地 expiresAt 仍显示有效 → 卡死在 401。
-			if serr := acct.SaveAtomic(); serr != nil {
-				log.Printf("pricing token save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, serr)
 			}
 		}
 		pricing, err := rt.Upstream.FetchModelPricing(acct)
@@ -4885,6 +5761,13 @@ func (a *App) savePricingCache() {
 	a.pricingMu.Unlock()
 	raw, err := json.MarshalIndent(cache, "", "  ")
 	if err != nil {
+		return
+	}
+	// 判定与写入必须同在 refreshMu 之下：先判后放锁会留下「刚判完就被 Close 置位」的窗口，
+	// 而 Close 之后写文件就是「与退出/测试目录清理抢文件」的根因（见 waitRefresh 的说明）。
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+	if a.closed {
 		return
 	}
 	_ = os.WriteFile(a.pricingFP, raw, 0o644)
